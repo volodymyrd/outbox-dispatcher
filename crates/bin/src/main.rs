@@ -379,10 +379,8 @@ async fn validate_schema(pool: &PgPool) -> Result<()> {
 
         if db_version > max_binary_version {
             anyhow::bail!(
-                "schema version mismatch: database is at migration version {} but this binary \
-                 only knows up to {}; upgrade the binary before running",
-                db_version,
-                max_binary_version
+                "schema version mismatch: database is at migration version {db_version} but this binary \
+                 only knows up to {max_binary_version}; upgrade the binary before running"
             );
         }
     }
