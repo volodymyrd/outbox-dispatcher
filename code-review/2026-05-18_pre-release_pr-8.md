@@ -176,8 +176,8 @@ WORKDIR /build
 
 | # | Title | File:Line | Severity | Category | Status | Notes |
 |---|-------|-----------|----------|----------|--------|-------|
-| 1 | Migration advisory lock never released — multi-replica startup deadlocks | `crates/bin/src/main.rs:354-377` | High | Concurrency / Correctness | TODO | Add explicit `pg_advisory_unlock` after migrator runs; release even on error |
-| 2 | Dockerfile base image floats among 1.88.x patches | `docker/Dockerfile:4` | Low | Config / Reproducibility | TODO | Pin to `rust:1.88.0-bookworm` to match `rust-toolchain.toml` |
+| 1 | Migration advisory lock never released — multi-replica startup deadlocks | `crates/bin/src/main.rs:354-377` | High | Concurrency / Correctness | DONE | Removed manual `pg_advisory_lock` wrapper entirely — `MIGRATOR.run(pool)` already holds its own internal advisory lock; no outer lock needed |
+| 2 | Dockerfile base image floats among 1.88.x patches | `docker/Dockerfile:4` | Low | Config / Reproducibility | DONE | Pinned to `rust:1.88.0-bookworm` |
 
 > **Instructions for the implementing LLM:**
 > - Change `TODO` to `DONE` once a finding is fully addressed.

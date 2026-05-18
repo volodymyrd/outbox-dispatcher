@@ -347,31 +347,11 @@ async fn run() -> Result<()> {
 
 // ── Migration helpers ──────────────────────────────────────────────────────────
 
-/// Advisory-lock id for the migration runner. Arbitrary stable 64-bit constant;
-/// any value works as long as all dispatcher instances use the same one.
-const MIGRATION_ADVISORY_LOCK_ID: i64 = 3_865_756_458;
-
 async fn run_migrations(pool: &PgPool) -> Result<()> {
-    // Acquire a single connection and hold it for the entire migration.
-    // pg_advisory_lock is session-level: it releases automatically when the
-    // connection is returned to the pool (i.e. when `conn` drops).
-    let mut conn = pool
-        .acquire()
-        .await
-        .context("acquiring connection for migration advisory lock")?;
-
-    sqlx::query("SELECT pg_advisory_lock($1)")
-        .bind(MIGRATION_ADVISORY_LOCK_ID)
-        .execute(&mut *conn)
-        .await
-        .context("acquiring migration advisory lock")?;
-
     MIGRATOR
-        .run(&mut *conn)
+        .run(pool)
         .await
         .context("running database migrations")?;
-
-    // `conn` drops here, releasing the advisory lock.
     info!("database migrations applied successfully");
     Ok(())
 }

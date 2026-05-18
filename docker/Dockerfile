@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # ── Stage 1: install cargo-chef ───────────────────────────────────────────────
-FROM rust:1.88-bookworm AS chef
+FROM rust:1.88.0-bookworm AS chef
 RUN cargo install --locked cargo-chef --version 0.1.68
 WORKDIR /build
 
