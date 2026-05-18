@@ -8,8 +8,11 @@
 #   ADMIN_TOKEN    any random string (protects the admin API)
 #
 # Usage (local dev):
-#   cp examples/config.minimal.toml envs/app_config_local.toml
-#   DATABASE_URL=... ADMIN_TOKEN=... cargo run
+#   cp examples/config.minimal.toml envs/app_config_personal.toml
+#   APP_ENV=personal DATABASE_URL=... ADMIN_TOKEN=... cargo run
+#
+#   (Uses APP_ENV=personal so it does not overwrite the tracked envs/app_config_local.toml.
+#    envs/app_config_personal.toml is gitignored.)
 #
 # Usage (Docker):
 #   DATABASE_URL=... ADMIN_TOKEN=... \

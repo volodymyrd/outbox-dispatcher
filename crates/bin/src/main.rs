@@ -300,8 +300,12 @@ async fn run() -> Result<()> {
                 });
             }
 
+            // Clone the token before moving it into the scheduler so the error
+            // path can still signal workers to shut down cleanly.
+            let shutdown_main = shutdown.clone();
+
             info!("starting scheduler");
-            run_scheduler_with_cycle_tracker(
+            let scheduler_result = run_scheduler_with_cycle_tracker(
                 repo,
                 callback,
                 dispatch_config,
@@ -310,24 +314,29 @@ async fn run() -> Result<()> {
                 shutdown,
                 Some(last_cycle_at),
             )
-            .await
-            .context("scheduler exited with error")?;
+            .await;
 
-            // Wait for the admin server, retention worker, and stats sampler to drain
-            // before flushing the tracer. This ensures spans emitted during the workers'
-            // final drain step are queued before the batch exporter is shut down.
+            // Always cancel and drain the workers regardless of how the scheduler
+            // exited. On the Ok path the token is already cancelled (the scheduler
+            // only returns when it sees cancellation); on the Err path we cancel
+            // here so workers can break out of their loops cleanly.
+            shutdown_main.cancel();
             while let Some(res) = workers.join_next().await {
                 if let Err(e) = res {
                     warn!(error = ?e, "background worker exited abnormally during shutdown");
                 }
             }
 
-            // Flush any buffered spans before the process exits.
+            // Always flush the tracer, even on error — spans from the failure
+            // path are exactly what operators need to inspect.
             if let Some(provider) = tracer_provider
                 && let Err(e) = provider.shutdown()
             {
                 warn!(error = ?e, "OpenTelemetry tracer shutdown failed");
             }
+
+            // Propagate the scheduler's error (if any) after draining.
+            scheduler_result.context("scheduler exited with error")?;
 
             info!("outbox-dispatcher stopped cleanly");
         }
@@ -534,13 +543,17 @@ async fn run_stats_sampler(repo: Arc<dyn Repo>, interval: Duration, shutdown: Ca
     // Track callbacks seen on the previous tick so we can zero out stale series
     // when a callback drains to zero and disappears from fetch_stats results.
     let mut last_callbacks: HashSet<String> = HashSet::new();
+    // Run the first sample immediately so Prometheus has data on the very first
+    // scrape after process start; subsequent cycles sleep `interval`.
+    let mut next_sleep = Duration::ZERO;
 
     loop {
         tokio::select! {
             biased;
             _ = shutdown.cancelled() => return,
-            _ = tokio::time::sleep(interval) => {}
+            _ = tokio::time::sleep(next_sleep) => {}
         }
+        next_sleep = interval;
 
         match repo.fetch_stats().await {
             Ok(stats) => {

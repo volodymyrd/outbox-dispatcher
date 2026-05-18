@@ -1,8 +1,12 @@
-.DS_Strore
+.DS_Store
 .idea
 .env
 .env.toml
 
+# User-created local config overlays (not tracked; generated from examples/)
+examples/config.prod.toml
+docker/config.prod.toml
+envs/app_config_personal.toml
 
 # Added by cargo
 
