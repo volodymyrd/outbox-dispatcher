@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 use crate::config::DispatchConfig;
 use crate::error::Result;
+use crate::metrics;
 use crate::schema::{
     CallbackStats, CallbackTarget, DeadLetterRow, DeliveryRow, DueDelivery, EventWithDeliveries,
     ExternalPendingRow, PageParams, RawEvent, RawEventSerializable, RetentionDeleted, RetryOutcome,
@@ -370,9 +371,10 @@ impl Repo for PgRepo {
                         error = %err,
                         "dead-lettering delivery with invalid callback spec",
                     );
+                    metrics::inc_corrupted_rows_total(metrics::stage::DISPATCH);
                     let reason_owned = format!("invalid callback spec: {err}");
                     let reason = truncate_at_char_boundary(&reason_owned, 4096);
-                    if let Err(db_err) = sqlx::query!(
+                    sqlx::query!(
                         r#"
                         UPDATE outbox_deliveries
                         SET dead_letter  = TRUE,
@@ -385,13 +387,14 @@ impl Repo for PgRepo {
                     )
                     .execute(&self.pool)
                     .await
-                    {
+                    .map_err(|db_err| {
                         tracing::error!(
                             delivery_id = row.delivery_id,
                             error = %db_err,
                             "failed to dead-letter poison-pill delivery",
                         );
-                    }
+                        crate::error::Error::Database(db_err)
+                    })?;
                 }
             }
         }
