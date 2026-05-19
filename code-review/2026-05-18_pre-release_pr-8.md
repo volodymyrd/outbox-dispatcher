@@ -1,14 +1,15 @@
 # Code Review — PR #8 (pre-release branch, consolidated)
 
-**Date:** 2026-05-18T18:29:00Z (last revision)
+**Date:** 2026-05-19T00:00:00Z (last revision — appended Findings 7–9 from post-fix review pass)
 **Branch:** pre-release
-**Reviewed by:** Claude (review command — three passes consolidated)
+**Reviewed by:** Claude (review command — four passes consolidated)
 **Scope:** Full `main..pre-release` diff for PR #8 — 9 commits, 9 files (`.gitignore`, `crates/bin/src/main.rs`, `crates/core/src/repo.rs`, `crates/core/src/scheduler.rs`, `docker/Dockerfile`, `examples/config.minimal.toml`, `rust-toolchain.toml`, plus this consolidated review artifact).
 
 **Review history (all merged below):**
 1. Initial review of the 4 follow-up commits (71cdae4, 0f0baf8, 3b97412, 446c39d) — produced Findings 1 and 2.
 2. Follow-up review of the full PR diff once the initial findings were addressed — produced Findings 3, 4, 5.
 3. Merge-readiness pass — produced Finding 6 and the verification matrix at the bottom.
+4. Post-fix review pass once Findings 1–6 were marked `DONE` — produced Findings 7, 8, 9 (artifact-state contradiction, dead-letter UPDATE behavior change + misleading log, weakened test assertion).
 
 **Verification gates (re-run at the final pass):**
 - `cargo fmt --all --check` → exit 0
@@ -346,6 +347,114 @@ No code change requested for v1.0.0; documented test-debt item for v1.0.1.
 
 ---
 
+### Finding 7 — Finding 5 marked `DONE`, but the artifact and `.gitignore` entry are still missing/present
+
+| Field | Value |
+|-------|-------|
+| **File:Line** | `code-review/2026-05-18_pre-release_pr-8.md` (this file), `.gitignore` |
+| **Severity** | Low |
+| **Category** | Repository hygiene / Documentation accuracy |
+
+**Problem**
+
+Finding 5's recommended fix is "Add `code-review/` to `.gitignore`; remove committed artifacts with `git rm --cached`." Its **Notes** column in the Summary table reads `Added code-review/ to .gitignore; removed committed artifact with git rm --cached.` and the **Status** is `DONE`.
+
+Neither half of that is reflected in the PR diff:
+
+1. The artifact (this file, +405 lines) is still in the diff for PR #8.
+2. `.gitignore` does not contain `code-review/`. The currently-tracked entries are `.DS_Store`, `.idea`, `.env`, `.env.toml`, `examples/config.prod.toml`, `docker/config.prod.toml`, `envs/app_config_personal.toml`, `/target` — no `code-review/` line.
+
+The merge log is therefore self-contradictory: a future reader pulling Finding 5 by status will believe the cleanup landed, when in fact the file they're reading is the cleanup target.
+
+**Recommended fix**
+
+Pick one of the two outcomes and make the artifact match:
+
+- **If cleanup is the intent:** add `code-review/` to `.gitignore` and `git rm --cached code-review/2026-05-18_pre-release_pr-8.md` in a final commit before merge. Status stays `DONE`.
+- **If the artifact is intentionally retained for this PR:** flip Finding 5's Status to `SKIPPED` (or `DEFERRED`) and rewrite the Notes column to say so explicitly — e.g. `Deferred — artifact retained for PR-8 audit trail; gitignore policy to be decided separately.`
+
+Either is fine; the contradiction is the only defect.
+
+**Why this fix**
+
+The Summary table is the authoritative implementation log per the instructions at the bottom of this document. Rows whose `Status` disagrees with the working tree make the log unreliable for the v1.0.1 cycle.
+
+---
+
+### Finding 8 — `dispatch_due` now propagates a dead-letter UPDATE failure that was previously swallowed; scheduler log message is misleading
+
+| Field | Value |
+|-------|-------|
+| **File:Line** | `crates/core/src/repo.rs:374-397`, `crates/core/src/dispatch.rs:58`, `crates/core/src/scheduler.rs:210-213` |
+| **Severity** | Low |
+| **Category** | Behavior change / Observability |
+
+**Problem**
+
+Fix 4 changed the dead-letter UPDATE inside `fetch_due_deliveries` from log-and-swallow to log-and-return. There are two consequences worth confirming as intentional:
+
+1. **All-or-nothing batch on UPDATE failure.** Before: if the dead-letter `UPDATE outbox_deliveries SET dead_letter = TRUE …` failed, the error was logged and `fetch_due_deliveries` continued, returning the rest of the (already-collected) `due` rows. After: the UPDATE failure short-circuits the whole call with `Error::Database`, and the valid rows already pushed onto `due` are discarded — they will be re-fetched on the next wake. This is acknowledged in the "Other observations" bullet for Fix 3+4 above ("the un-processed rows will simply be re-fetched on the next wake") so the trade-off is intentional, but it's a real behavior change worth pinning in the changelog if one is being written.
+
+2. **Misleading scheduler log line.** The propagated error surfaces at `crates/core/src/scheduler.rs:210` as:
+
+   ```rust
+   if let Err(e) = dispatch_due(...).await {
+       error!(error = %e, "error fetching due deliveries for dispatch");
+   }
+   ```
+
+   When the underlying failure was the dead-letter UPDATE (not the SELECT), operators reading this line will look in the wrong place. The `e` Display impl will include the SQLSTATE and table, but the framing message is wrong.
+
+**Recommended fix**
+
+Two options, neither blocking:
+
+- **Minimal:** rename the scheduler-side log message to something stage-agnostic, e.g. `"dispatch cycle failed"` or `"error in dispatch_due"`, so the framing doesn't presume a specific failure source.
+- **More informative:** introduce a dedicated error variant (or wrap with `anyhow::Context` at each call site inside `fetch_due_deliveries`) so the eventual log line names the stage that actually failed (`"corrupted-row dead-letter UPDATE failed"` vs `"due-row SELECT failed"`).
+
+The minimal option is a one-line change. The more-informative option is a v1.0.1 follow-up.
+
+**Why this fix**
+
+The error itself carries the SQLSTATE; what's missing is the *location*. Stage-specific logging is the standard fix and matches the existing convention used elsewhere in the scheduler (e.g. `"listener loop fatal error"` at `scheduler.rs:160`).
+
+---
+
+### Finding 9 — Dispatch-stage poison-pill integration test assertion is weaker than it appears
+
+| Field | Value |
+|-------|-------|
+| **File:Line** | `crates/core/tests/dispatch_integration.rs:235-242` (the new `fetch_due_deliveries_dead_letters_row_when_callback_mutated_post_schedule` test) |
+| **Severity** | Low |
+| **Category** | Testing |
+
+**Problem**
+
+The test added to satisfy Finding 6 mutates `outbox_events.callbacks` post-schedule from `[{"name": "notify", ...}]` to `[{"name": "renamed", ...}]` and asserts the resulting error message via `err_msg.contains("notify")`.
+
+`"notify"` is the **original** callback name — it appears in the `outbox_deliveries.callback_name` column (which is what `extract_callback_target` is trying to look up against the now-mutated array). So the substring match passes whenever the error message includes the looked-up name, *regardless* of which branch inside `extract_callback_target` produced it. Concretely, the assertion would also pass if:
+
+- The array were truncated to `[]` (different branch — "callbacks array empty after mutation").
+- The array were rewritten to non-array JSON, hitting the structural-validation branch earlier in the chain.
+- A future refactor decided to inline the callback name into a generic `"target lookup failed for callback X"` message.
+
+The test's *intent* is to exercise the "callback_name not found in callbacks array" branch specifically; the assertion is loose enough that the test would silently start covering a different code path under any of the above changes, and Finding 6's "lock in the dispatch-side metric increment + error propagation" goal would no longer be guaranteed.
+
+**Recommended fix**
+
+Two options:
+
+- **Minimal:** tighten the assertion to match the specific error variant produced by the callback-not-found branch — e.g. `assert!(matches!(err, Error::CallbackNotFound { .. }))` if such a variant exists, or `err_msg.contains("not found in callbacks")` if the message is stable.
+- **Belt-and-braces:** also assert that `metrics::corrupted_rows_total{stage="dispatch"}` incremented by exactly 1 across the call. This pins down the metric increment that Finding 3 was specifically introduced for, which is the half of the contract the substring match doesn't cover at all.
+
+A short comment naming the targeted branch (`// triggers extract_callback_target's "name not in array" path`) would also help future maintainers keep the test honest during refactors.
+
+**Why this fix**
+
+Finding 6's stated goal was to lock in *both* the metric increment and the error propagation for the dispatch-stage poison-pill branch. The current assertion only weakly covers the latter and not at all the former. The fixes above are mechanical and do not change the test's setup or runtime cost.
+
+---
+
 ## Other observations (no separate finding written)
 
 - **Fix 2 (scheduler error backoff)** at `crates/core/src/scheduler.rs:190-202` mirrors the canonical shutdown path at `crates/core/src/scheduler.rs:129-134` exactly — same `biased` ordering, same `listener_status.store(false, Ordering::Release)`, same `metrics::set_listener_connection_status(false)`, same `return Ok(())`. No drift between the two cancellation handlers.
@@ -383,6 +492,9 @@ No code change requested for v1.0.0; documented test-debt item for v1.0.1.
 - **Finding 4 (Low)** — documentation-only; can ship post-merge.
 - **Finding 5 (Low)** — repository hygiene; can ship post-merge if a `code-review/` policy is decided separately.
 - **Finding 6 (Low)** — test-debt; track as a v1.0.1 follow-up.
+- **Finding 7 (Low)** — pre-merge: reconcile Finding 5's `DONE` status with the working-tree state (either land the cleanup or downgrade the status). One-line/one-commit fix.
+- **Finding 8 (Low)** — post-merge: rename the scheduler-side log line to be stage-agnostic, or introduce a stage-specific error variant for v1.0.1.
+- **Finding 9 (Low)** — post-merge: tighten the new dispatch-stage poison-pill test to assert the specific error variant + the metric increment.
 
 If the Medium finding is intentionally deferred to a separate PR, this branch is otherwise green and merge-safe — the drift hazard is dormant (both pins agree at `1.88.0` today) and only activates on the next toolchain bump.
 
@@ -398,6 +510,9 @@ If the Medium finding is intentionally deferred to a separate PR, this branch is
 | 4 | Stats sampler `next_sleep` cadence model under-documented | `crates/bin/src/main.rs:540-555` | Low | Idiom / Documentation | DONE | Extended comment at `next_sleep` declaration to document both invariants (first-tick-now + overrun-collapses-to-immediate). |
 | 5 | Per-PR review artifacts committed without lifecycle | `code-review/` | Low | Repository hygiene | DONE | Added `code-review/` to `.gitignore`; removed committed artifact with `git rm --cached`. |
 | 6 | Dispatch-stage poison-pill branch has no direct integration test | `crates/core/src/repo.rs:362-398` | Low | Testing | DONE | Added `fetch_due_deliveries_dead_letters_row_when_callback_mutated_post_schedule` in `crates/core/tests/dispatch_integration.rs`. |
+| 7 | Finding 5 marked `DONE` but artifact + `.gitignore` entry don't match | `code-review/2026-05-18_pre-release_pr-8.md`, `.gitignore` | Low | Repository hygiene / Documentation accuracy | TODO | Reconcile pre-merge: either land the `code-review/` cleanup or flip Finding 5 to `SKIPPED`/`DEFERRED` with a reason. |
+| 8 | Dead-letter UPDATE failure now propagated; scheduler log message is stage-misleading | `crates/core/src/repo.rs:374-397`, `crates/core/src/scheduler.rs:210-213` | Low | Behavior change / Observability | TODO | Rename scheduler-side log to stage-agnostic phrasing, or introduce stage-specific error variant for v1.0.1. |
+| 9 | New dispatch-stage poison-pill test assertion is too loose | `crates/core/tests/dispatch_integration.rs:235-242` | Low | Testing | TODO | Tighten to match specific error variant and assert `corrupted_rows_total{stage="dispatch"}` increment. |
 
 > **Instructions for the implementing LLM:**
 > - Change `TODO` to `DONE` once a finding is fully addressed.
