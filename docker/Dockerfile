@@ -1,12 +1,13 @@
 # syntax=docker/dockerfile:1
 
 # ── Stage 1: install cargo-chef ───────────────────────────────────────────────
-FROM rust:1.87-bookworm AS chef
+FROM rust:1.88.0-bookworm AS chef
 RUN cargo install --locked cargo-chef --version 0.1.68
 WORKDIR /build
 
 # ── Stage 2: compute dependency recipe ───────────────────────────────────────
 FROM chef AS planner
+COPY rust-toolchain.toml ./
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 RUN cargo chef prepare --recipe-path recipe.json
@@ -14,6 +15,7 @@ RUN cargo chef prepare --recipe-path recipe.json
 # ── Stage 3: compile dependencies only ───────────────────────────────────────
 FROM chef AS builder
 ENV SQLX_OFFLINE=true
+COPY rust-toolchain.toml ./
 COPY --from=planner /build/recipe.json recipe.json
 # This layer is cached as long as Cargo.toml / Cargo.lock are unchanged.
 RUN cargo chef cook --release --recipe-path recipe.json

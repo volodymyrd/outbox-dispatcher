@@ -190,7 +190,16 @@ pub async fn run_scheduler_with_cycle_tracker(
                 let backoff = poll_interval.min(Duration::from_millis(
                     100u64.saturating_mul(1u64 << consecutive_errors.min(6)),
                 ));
-                tokio::time::sleep(backoff).await;
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => {
+                        info!("scheduler received shutdown signal during error backoff, stopping");
+                        listener_status.store(false, Ordering::Release);
+                        metrics::set_listener_connection_status(false);
+                        return Ok(());
+                    }
+                    _ = tokio::time::sleep(backoff) => {}
+                }
                 // Reset the poll timer before continuing.
                 next_poll = Instant::now() + poll_interval;
                 continue;
@@ -199,7 +208,7 @@ pub async fn run_scheduler_with_cycle_tracker(
 
         // ── Step 2: dispatch due deliveries ───────────────────────────────────
         if let Err(e) = dispatch_due(repo.as_ref(), callback.as_ref(), &config).await {
-            error!(error = %e, "error fetching due deliveries for dispatch");
+            error!(error = %e, "dispatch cycle failed");
             // Non-fatal: individual dispatch failures are handled inside dispatch_due.
         }
 
