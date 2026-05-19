@@ -208,7 +208,7 @@ pub async fn run_scheduler_with_cycle_tracker(
 
         // ── Step 2: dispatch due deliveries ───────────────────────────────────
         if let Err(e) = dispatch_due(repo.as_ref(), callback.as_ref(), &config).await {
-            error!(error = %e, "error fetching due deliveries for dispatch");
+            error!(error = %e, "dispatch cycle failed");
             // Non-fatal: individual dispatch failures are handled inside dispatch_due.
         }
 

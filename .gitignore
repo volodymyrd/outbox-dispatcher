@@ -8,6 +8,9 @@ examples/config.prod.toml
 docker/config.prod.toml
 envs/app_config_personal.toml
 
+# Local review-command output (per-PR, not part of repo history)
+code-review/
+
 # Added by cargo
 
 /target

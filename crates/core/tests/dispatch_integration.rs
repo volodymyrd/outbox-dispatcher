@@ -263,9 +263,15 @@ async fn fetch_due_deliveries_dead_letters_row_when_callback_mutated_post_schedu
 
     assert!(dead_letter, "row must be marked dead_letter = TRUE");
     let err_msg = last_error.expect("last_error must be set");
+    // Triggers extract_callback_target's "name not in array" path, which produces
+    // Error::CallbackTargetMissing. Assert the specific branch, not just substring "notify".
+    assert!(
+        err_msg.contains("not found in event callbacks array"),
+        "last_error must indicate CallbackTargetMissing (not-found branch); got: {err_msg}"
+    );
     assert!(
         err_msg.contains("notify"),
-        "last_error must reference the missing callback name; got: {err_msg}"
+        "last_error must reference the missing callback name 'notify'; got: {err_msg}"
     );
 }
 
