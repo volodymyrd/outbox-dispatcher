@@ -204,6 +204,71 @@ async fn lock_delivery_returns_false_when_already_locked() {
     );
 }
 
+/// Dispatch-stage poison-pill: when `callbacks` JSONB is mutated after schedule so the
+/// delivery's `callback_name` no longer exists in the array, `fetch_due_deliveries`
+/// dead-letters the row (sets `dead_letter = TRUE`, records `last_error`) and returns
+/// an empty batch rather than surfacing the corrupt row to the caller.
+///
+/// This covers the `Err` branch at `crates/core/src/repo.rs:363-398` that increments
+/// `metrics::stage::DISPATCH` and issues the dead-letter UPDATE.
+#[tokio::test]
+async fn fetch_due_deliveries_dead_letters_row_when_callback_mutated_post_schedule() {
+    let (pool, _container) = setup_db().await;
+    let repo = Arc::new(PgRepo::new(pool.clone(), test_config()));
+
+    let delivery_id = insert_and_schedule_event(&pool).await;
+
+    // Confirm the row is visible before mutation.
+    let due_before = repo
+        .fetch_due_deliveries(10)
+        .await
+        .expect("fetch_due_deliveries before mutation");
+    assert_eq!(
+        due_before.len(),
+        1,
+        "delivery must be visible before mutation"
+    );
+
+    // Mutate the event's callbacks JSONB so the scheduled callback_name ("notify")
+    // no longer appears — simulating a post-schedule modification.
+    sqlx::query(
+        "UPDATE outbox_events \
+         SET callbacks = '[{\"name\": \"renamed\", \"url\": \"https://example.com/hook\"}]'::jsonb \
+         WHERE event_id = (SELECT event_id FROM outbox_deliveries WHERE id = $1)",
+    )
+    .bind(delivery_id)
+    .execute(&pool)
+    .await
+    .expect("mutate callbacks");
+
+    // fetch_due_deliveries must NOT return the row — it must dead-letter it instead.
+    let due_after = repo
+        .fetch_due_deliveries(10)
+        .await
+        .expect("fetch_due_deliveries after mutation must not propagate db error");
+    assert!(
+        due_after.is_empty(),
+        "poison-pill row must be dead-lettered and removed from the due batch"
+    );
+
+    // Verify the row was dead-lettered with an appropriate last_error.
+    let row = sqlx::query("SELECT dead_letter, last_error FROM outbox_deliveries WHERE id = $1")
+        .bind(delivery_id)
+        .fetch_one(&pool)
+        .await
+        .expect("fetch delivery after dead-letter");
+
+    let dead_letter: bool = row.get("dead_letter");
+    let last_error: Option<String> = row.get("last_error");
+
+    assert!(dead_letter, "row must be marked dead_letter = TRUE");
+    let err_msg = last_error.expect("last_error must be set");
+    assert!(
+        err_msg.contains("notify"),
+        "last_error must reference the missing callback name; got: {err_msg}"
+    );
+}
+
 /// After `mark_dispatched_managed` the row no longer appears in `fetch_due_deliveries`
 /// even after the original `locked_until` would have expired.
 #[tokio::test]

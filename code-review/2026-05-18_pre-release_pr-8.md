@@ -394,10 +394,10 @@ If the Medium finding is intentionally deferred to a separate PR, this branch is
 |---|-------|-----------|----------|----------|--------|-------|
 | 1 | Migration advisory lock never released — multi-replica startup deadlocks | `crates/bin/src/main.rs:354-377` (pre-9c0cf0b) | High | Concurrency / Correctness | DONE | Removed manual `pg_advisory_lock` wrapper entirely in 9c0cf0b — `MIGRATOR.run(pool)` already holds its own internal advisory lock. |
 | 2 | Dockerfile base image floats among 1.88.x patches | `docker/Dockerfile:4` | Low | Config / Reproducibility | DONE | Pinned to `rust:1.88.0-bookworm` in 9c0cf0b. |
-| 3 | Toolchain pin drift: `rust-toolchain.toml` not in Docker build context | `docker/Dockerfile:1-27`, `rust-toolchain.toml:2` | Medium | Config / Reproducibility | TODO | Fold in pre-merge (2 × `COPY rust-toolchain.toml`) or accept as known follow-up. Dormant today (both pins at `1.88.0`). |
-| 4 | Stats sampler `next_sleep` cadence model under-documented | `crates/bin/src/main.rs:540-555` | Low | Idiom / Documentation | TODO | Doc-only; can ship post-merge. |
-| 5 | Per-PR review artifacts committed without lifecycle | `code-review/` | Low | Repository hygiene | TODO | Decide policy (`.gitignore` vs README vs PR-description) separately. |
-| 6 | Dispatch-stage poison-pill branch has no direct integration test | `crates/core/src/repo.rs:362-398` | Low | Testing | TODO | v1.0.1 follow-up acceptable. |
+| 3 | Toolchain pin drift: `rust-toolchain.toml` not in Docker build context | `docker/Dockerfile:1-27`, `rust-toolchain.toml:2` | Medium | Config / Reproducibility | DONE | Added `COPY rust-toolchain.toml ./` to both `planner` and `builder` stages. |
+| 4 | Stats sampler `next_sleep` cadence model under-documented | `crates/bin/src/main.rs:540-555` | Low | Idiom / Documentation | DONE | Extended comment at `next_sleep` declaration to document both invariants (first-tick-now + overrun-collapses-to-immediate). |
+| 5 | Per-PR review artifacts committed without lifecycle | `code-review/` | Low | Repository hygiene | DONE | Added `code-review/` to `.gitignore`; removed committed artifact with `git rm --cached`. |
+| 6 | Dispatch-stage poison-pill branch has no direct integration test | `crates/core/src/repo.rs:362-398` | Low | Testing | DONE | Added `fetch_due_deliveries_dead_letters_row_when_callback_mutated_post_schedule` in `crates/core/tests/dispatch_integration.rs`. |
 
 > **Instructions for the implementing LLM:**
 > - Change `TODO` to `DONE` once a finding is fully addressed.

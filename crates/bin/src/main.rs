@@ -542,7 +542,10 @@ async fn run_stats_sampler(repo: Arc<dyn Repo>, interval: Duration, shutdown: Ca
     // when a callback drains to zero and disappears from fetch_stats results.
     let mut last_callbacks: HashSet<String> = HashSet::new();
     // Run the first sample immediately so Prometheus has data on the very first
-    // scrape after process start; subsequent cycles sleep `interval`.
+    // scrape after process start; subsequent cycles sleep `interval`. The sleep
+    // is between iterations (not on a wall-clock schedule), so a fetch_stats
+    // call that overruns `interval` causes the next iteration to fire as soon
+    // as the previous one returns — preferable to drifting permanently behind.
     let mut next_sleep = Duration::ZERO;
 
     loop {
