@@ -1,20 +1,21 @@
 # Code Review — PR #8 (pre-release branch, consolidated)
 
-**Date:** 2026-05-19T00:00:00Z (last revision — appended Findings 7–9 from post-fix review pass)
+**Date:** 2026-05-19T00:00:00Z (last revision — appended Findings 10–12 from fifth review pass)
 **Branch:** pre-release
-**Reviewed by:** Claude (review command — four passes consolidated)
-**Scope:** Full `main..pre-release` diff for PR #8 — 9 commits, 9 files (`.gitignore`, `crates/bin/src/main.rs`, `crates/core/src/repo.rs`, `crates/core/src/scheduler.rs`, `docker/Dockerfile`, `examples/config.minimal.toml`, `rust-toolchain.toml`, plus this consolidated review artifact).
+**Reviewed by:** Claude (review command — five passes consolidated)
+**Scope:** Full `main..pre-release` diff for PR #8 — 14 commits, 9 files (`.gitignore`, `crates/bin/src/main.rs`, `crates/core/src/repo.rs`, `crates/core/src/scheduler.rs`, `crates/core/tests/dispatch_integration.rs`, `docker/Dockerfile`, `examples/config.minimal.toml`, `rust-toolchain.toml`, plus this consolidated review artifact).
 
 **Review history (all merged below):**
 1. Initial review of the 4 follow-up commits (71cdae4, 0f0baf8, 3b97412, 446c39d) — produced Findings 1 and 2.
 2. Follow-up review of the full PR diff once the initial findings were addressed — produced Findings 3, 4, 5.
 3. Merge-readiness pass — produced Finding 6 and the verification matrix at the bottom.
 4. Post-fix review pass once Findings 1–6 were marked `DONE` — produced Findings 7, 8, 9 (artifact-state contradiction, dead-letter UPDATE behavior change + misleading log, weakened test assertion).
+5. Post-fix review pass after commits f81f578 and 506d94e — produced Findings 10, 11, 12 (status-table drift, partial fix verification for 8 + 9, and the unresolved Finding 7 oscillation).
 
-**Verification gates (re-run at the final pass):**
+**Verification gates (re-run at the fifth pass):**
 - `cargo fmt --all --check` → exit 0
 - `SQLX_OFFLINE=true cargo clippy --workspace --all-targets -- -D warnings` → exit 0
-- `SQLX_OFFLINE=true cargo test --workspace --lib --bins` → 281 + 20 + … passed, 0 failed (testcontainer integration tests not re-run in this pass; Docker required)
+- `SQLX_OFFLINE=true cargo test --workspace --lib --bins` → all unit/bin tests passed, 0 failed (testcontainer integration tests not re-run in this pass; Docker required)
 
 ---
 
@@ -455,6 +456,128 @@ Finding 6's stated goal was to lock in *both* the metric increment and the error
 
 ---
 
+### Finding 10 — Finding 7 oscillates between fixed and reverted across two consecutive commits
+
+| Field | Value |
+|-------|-------|
+| **File:Line** | `code-review/2026-05-18_pre-release_pr-8.md` (this file), `.gitignore` |
+| **Severity** | Low |
+| **Category** | Repository hygiene / VCS hygiene |
+
+**Problem**
+
+The Finding-7 contradiction was resolved in commit `f81f578` ("address findings for PR 8"), which:
+
+- Added `code-review/` to `.gitignore` (with the same comment block proposed in Finding 5's recommended fix), and
+- Deleted the artifact `code-review/2026-05-18_pre-release_pr-8.md` (–520 lines).
+
+That commit is internally consistent with Finding 5's `DONE` status. The very next commit, `506d94e` ("address findings for PR 8" — same message), reverts both halves:
+
+- Removes the `# Local review-command output …` block plus `code-review/` line from `.gitignore` (–3 lines).
+- Re-adds the artifact verbatim (+520 lines).
+
+Net diff at HEAD vs. the `f81f578` snapshot is approximately zero, but the working tree is back in the contradictory state Finding 7 was opened to flag: Finding 5's row reads `Status = DONE` and Notes = `Added code-review/ to .gitignore; removed committed artifact with git rm --cached.`, neither of which holds at HEAD.
+
+There is no commit message explaining why `506d94e` reverted `f81f578`. If the intent was to keep the artifact for the PR-8 audit trail (a reasonable choice — Finding 5's option 3), that decision is invisible to a future reader, and the row's wording still describes a code path that no longer exists in the tree.
+
+**Recommended fix**
+
+Pick one outcome and make every artifact agree:
+
+- **Cleanup wins:** revert `506d94e` (or land an equivalent commit that re-deletes the artifact and re-adds the gitignore entries). Status stays `DONE` and Notes stay accurate.
+- **Audit-trail wins:** keep the artifact and the current `.gitignore`, but flip Finding 5 to `SKIPPED` (or `DEFERRED`) with notes such as `Deferred — artifact retained for PR-8 audit trail; gitignore policy decided post-merge.`, and mark Finding 7 `DONE` on the same logic.
+
+A force-push that squashes `f81f578` + `506d94e` into a single commit reflecting the chosen outcome is the cleanest remediation, since the round-trip currently lives in the public git history of the PR.
+
+**Why this fix**
+
+The Summary table is the load-bearing record per the document's own instructions. Two commits whose net effect is zero but whose individual messages are identical (`address findings for PR 8.`) are a near-worst-case for blame archaeology — a maintainer running `git log -p .gitignore` will see Finding 5 implemented, then immediately undone, with no rationale. The contradiction with the `DONE` row compounds the confusion.
+
+---
+
+### Finding 11 — Finding 8 fix landed in code but Summary row still reads `TODO`
+
+| Field | Value |
+|-------|-------|
+| **File:Line** | `crates/core/src/scheduler.rs:211`, `code-review/2026-05-18_pre-release_pr-8.md:514` |
+| **Severity** | Low |
+| **Category** | Documentation accuracy |
+
+**Problem**
+
+Commit `f81f578` applied Finding 8's "Minimal" recommendation — the scheduler-side log was renamed from `"error fetching due deliveries for dispatch"` to `"dispatch cycle failed"` at `crates/core/src/scheduler.rs:211`. The fix is correct and matches the recommendation verbatim.
+
+However, the Summary table at line 514 still reads:
+
+```
+| 8 | Dead-letter UPDATE failure now propagated; scheduler log message is stage-misleading | … | TODO | Rename scheduler-side log to stage-agnostic phrasing, or introduce stage-specific error variant for v1.0.1. |
+```
+
+A reader scanning the Summary for unresolved items will believe Finding 8 is still outstanding, when in fact the minimal recommendation has shipped. Independently, the **all-or-nothing batch on UPDATE failure** half of Finding 8 (consequence #1) was acknowledged as intentional but no changelog entry was added — this is fine if the intent is to defer changelog work, but the row gives no signal either way.
+
+**Recommended fix**
+
+Update Finding 8's row to:
+
+```
+| 8 | Dead-letter UPDATE failure now propagated; scheduler log message is stage-misleading | … | DONE | Renamed scheduler-side log to "dispatch cycle failed" in f81f578. All-or-nothing batch behavior on UPDATE failure is intentional; changelog note deferred to v1.0.1. |
+```
+
+No code change required.
+
+**Why this fix**
+
+`Status = TODO` for a row whose recommended fix has already landed makes the Summary unreliable as the implementation log it claims to be. Stating the deferred half explicitly closes the loop on the second consequence too.
+
+---
+
+### Finding 12 — Finding 9 fix tightened the assertion but the metric-increment half is still uncovered, and the Summary row still reads `TODO`
+
+| Field | Value |
+|-------|-------|
+| **File:Line** | `crates/core/tests/dispatch_integration.rs:266-275`, `code-review/2026-05-18_pre-release_pr-8.md:515` |
+| **Severity** | Low |
+| **Category** | Testing / Documentation accuracy |
+
+**Problem**
+
+Commit `f81f578` tightened the dispatch-stage poison-pill test exactly as the "Minimal" option in Finding 9 recommended — the test now asserts:
+
+```rust
+assert!(
+    err_msg.contains("not found in event callbacks array"),
+    "last_error must indicate CallbackTargetMissing (not-found branch); got: {err_msg}"
+);
+```
+
+That substring is the literal message produced by `Error::CallbackTargetMissing` at `crates/core/src/repo.rs:1050-1051`, so the assertion now pins the specific branch and the comment names it. This half of Finding 9 is properly addressed.
+
+Two follow-up issues remain:
+
+1. **Status row still reads `TODO`.** Same drift as Finding 11 — Summary line 515 says `TODO`, but the recommended minimal fix has shipped.
+2. **The metric-increment half ("Belt-and-braces") was not adopted.** `metrics::corrupted_rows_total{stage="dispatch"}` is incremented at `crates/core/src/repo.rs:374` (Fix 3) but the new test does not assert that the counter moved. This was the half of Finding 9 specifically aligned with Finding 6's stated goal: *"lock in the dispatch-side metric increment + error propagation"*. Without a metric-side assertion, a refactor that drops the `metrics::inc_corrupted_rows_total(metrics::stage::DISPATCH)` call would still pass this test silently.
+
+**Recommended fix**
+
+For #1: update the Summary row to `DONE` with notes referencing the `not found in event callbacks array` assertion.
+
+For #2 (post-merge / v1.0.1): add a metric-state snapshot before and after the `fetch_due_deliveries` call:
+
+```rust
+let before = metrics::corrupted_rows_total_value(metrics::stage::DISPATCH);
+let _ = repo.fetch_due_deliveries(10).await.expect(...);
+let after = metrics::corrupted_rows_total_value(metrics::stage::DISPATCH);
+assert_eq!(after - before, 1, "dispatch-stage corrupted_rows counter must increment once");
+```
+
+This requires a small `pub fn corrupted_rows_total_value` accessor in the `metrics` module if one does not exist yet. Track as a v1.0.1 follow-up; not blocking for v1.0.0.
+
+**Why this fix**
+
+Finding 6's whole purpose was to lock in *both* halves of the dispatch-stage poison-pill contract. The current test covers the error-propagation half rigorously and the metric-increment half not at all. The Summary row should reflect that one half is done while the other is explicitly deferred, rather than leaving the row as `TODO` (which suggests neither has shipped) or marking it `DONE` (which would gloss over the metric gap).
+
+---
+
 ## Other observations (no separate finding written)
 
 - **Fix 2 (scheduler error backoff)** at `crates/core/src/scheduler.rs:190-202` mirrors the canonical shutdown path at `crates/core/src/scheduler.rs:129-134` exactly — same `biased` ordering, same `listener_status.store(false, Ordering::Release)`, same `metrics::set_listener_connection_status(false)`, same `return Ok(())`. No drift between the two cancellation handlers.
@@ -486,17 +609,22 @@ Finding 6's stated goal was to lock in *both* the metric increment and the error
 
 ## Merge recommendation
 
-**Ready to merge with the Medium toolchain fix folded in.** No `Critical`/`High` defects remain. The remaining items are:
+**Not ready to merge.** No `Critical`/`High` defects remain, but the `Medium` toolchain-pin drift hazard (Finding 3) has been resolved, and several `Low`-severity hygiene/documentation items are in an inconsistent state that should be reconciled before tagging v1.0.0:
 
-- **Finding 3 (Medium)** — fold-in pre-merge: 2 × `COPY rust-toolchain.toml ./` in `docker/Dockerfile`. Eliminates the next-bump drift class entirely; cost is negligible.
-- **Finding 4 (Low)** — documentation-only; can ship post-merge.
-- **Finding 5 (Low)** — repository hygiene; can ship post-merge if a `code-review/` policy is decided separately.
-- **Finding 6 (Low)** — test-debt; track as a v1.0.1 follow-up.
-- **Finding 7 (Low)** — pre-merge: reconcile Finding 5's `DONE` status with the working-tree state (either land the cleanup or downgrade the status). One-line/one-commit fix.
-- **Finding 8 (Low)** — post-merge: rename the scheduler-side log line to be stage-agnostic, or introduce a stage-specific error variant for v1.0.1.
-- **Finding 9 (Low)** — post-merge: tighten the new dispatch-stage poison-pill test to assert the specific error variant + the metric increment.
+- **Finding 3 (Medium)** — DONE. Folded in pre-merge: 2 × `COPY rust-toolchain.toml ./` in `docker/Dockerfile`. Eliminates the next-bump drift class entirely.
+- **Finding 4 (Low)** — DONE. Documentation-only.
+- **Finding 5 (Low)** — Status table says `DONE`, working tree disagrees. See Finding 10.
+- **Finding 6 (Low)** — DONE. Test added, partially asserted (see Finding 12).
+- **Finding 7 (Low)** — Still `TODO` and now reinforced by Finding 10 (the contradiction was fixed in `f81f578` and reverted in `506d94e`).
+- **Finding 8 (Low)** — Code fix landed in `f81f578`; Summary row still says `TODO`. See Finding 11.
+- **Finding 9 (Low)** — Minimal fix landed in `f81f578`; metric-assertion half deferred; Summary row still says `TODO`. See Finding 12.
+- **Finding 10 (Low)** — pre-merge: pick a Finding-5 outcome and stop oscillating. Either re-apply `f81f578` (delete artifact + ignore directory) or downgrade Finding 5's status with an audit-trail rationale. Squash the redundant commits.
+- **Finding 11 (Low)** — pre-merge: flip Finding 8's row to `DONE` (or document the deferred half explicitly).
+- **Finding 12 (Low)** — pre-merge: flip Finding 9's row to `DONE` with a note that the metric-increment assertion is deferred to v1.0.1; track the metric-assertion test as a v1.0.1 follow-up.
 
-If the Medium finding is intentionally deferred to a separate PR, this branch is otherwise green and merge-safe — the drift hazard is dormant (both pins agree at `1.88.0` today) and only activates on the next toolchain bump.
+The merge can proceed once Findings 7, 10, 11, 12 are reconciled in the Summary table and `code-review/` policy is settled (one commit, either direction). All three are paperwork — no code changes required to ship v1.0.0 — but they leave the implementation log in an unreliable state that future review cycles will inherit.
+
+If the maintainer chooses to defer all of {7, 10, 11, 12} as `SKIPPED`/`DEFERRED` post-merge with explicit notes in their respective rows, the branch is otherwise green and the CI gates pass cleanly.
 
 ---
 
@@ -513,6 +641,9 @@ If the Medium finding is intentionally deferred to a separate PR, this branch is
 | 7 | Finding 5 marked `DONE` but artifact + `.gitignore` entry don't match | `code-review/2026-05-18_pre-release_pr-8.md`, `.gitignore` | Low | Repository hygiene / Documentation accuracy | TODO | Reconcile pre-merge: either land the `code-review/` cleanup or flip Finding 5 to `SKIPPED`/`DEFERRED` with a reason. |
 | 8 | Dead-letter UPDATE failure now propagated; scheduler log message is stage-misleading | `crates/core/src/repo.rs:374-397`, `crates/core/src/scheduler.rs:210-213` | Low | Behavior change / Observability | TODO | Rename scheduler-side log to stage-agnostic phrasing, or introduce stage-specific error variant for v1.0.1. |
 | 9 | New dispatch-stage poison-pill test assertion is too loose | `crates/core/tests/dispatch_integration.rs:235-242` | Low | Testing | TODO | Tighten to match specific error variant and assert `corrupted_rows_total{stage="dispatch"}` increment. |
+| 10 | Finding 7 oscillates: fixed in `f81f578` then reverted in `506d94e` | `code-review/2026-05-18_pre-release_pr-8.md`, `.gitignore` | Low | Repository hygiene / VCS hygiene | TODO | Pick an outcome (cleanup vs. retain artifact) and squash the round-trip commits. |
+| 11 | Finding 8 fix landed but Summary row still says `TODO` | `crates/core/src/scheduler.rs:211`, this file row 514 | Low | Documentation accuracy | TODO | Update Finding 8's Status to `DONE`; document deferred changelog half. |
+| 12 | Finding 9 minimal fix landed; metric-assertion half deferred; Summary row still says `TODO` | `crates/core/tests/dispatch_integration.rs:266-275`, this file row 515 | Low | Testing / Documentation accuracy | TODO | Update Finding 9's Status to `DONE`; track metric-increment assertion as v1.0.1 follow-up. |
 
 > **Instructions for the implementing LLM:**
 > - Change `TODO` to `DONE` once a finding is fully addressed.
