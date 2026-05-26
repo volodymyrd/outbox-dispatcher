@@ -2,7 +2,7 @@
 
 # ── Stage 1: install cargo-chef ───────────────────────────────────────────────
 FROM rust:1.88.0-bookworm AS chef
-RUN cargo install --locked cargo-chef --version 0.1.68
+RUN cargo install cargo-chef
 WORKDIR /build
 
 # ── Stage 2: compute dependency recipe ───────────────────────────────────────
