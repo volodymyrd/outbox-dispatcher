@@ -145,9 +145,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Download all binary artifacts
+      - name: Download binary artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: outbox-dispatcher-*
           path: artifacts/
 
       - name: Create GitHub Release
