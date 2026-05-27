@@ -86,10 +86,23 @@ jobs:
   # ── Build and push Docker image ───────────────────────────────────────────
   docker:
     name: Docker Image
-    needs: ci
+    needs: [ci, build-binaries]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Download Linux binary artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: outbox-dispatcher-linux-*
+          path: artifacts/
+
+      - name: Stage binaries for Docker build context
+        run: |
+          mkdir -p binary
+          cp artifacts/outbox-dispatcher-linux-x86_64/outbox-dispatcher-linux-x86_64 binary/outbox-dispatcher-linux-amd64
+          cp artifacts/outbox-dispatcher-linux-aarch64/outbox-dispatcher-linux-aarch64 binary/outbox-dispatcher-linux-arm64
+          chmod +x binary/outbox-dispatcher-linux-amd64 binary/outbox-dispatcher-linux-arm64
 
       - name: Log in to GHCR
         uses: docker/login-action@v3
