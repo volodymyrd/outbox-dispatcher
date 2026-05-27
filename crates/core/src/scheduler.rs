@@ -31,7 +31,7 @@ use crate::metrics;
 use crate::repo::Repo;
 use crate::timeout_sweep::sweep_hung_external;
 use sqlx::postgres::PgListener;
-use tokio::time::{Instant, sleep_until};
+use tokio::time::{Instant, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
@@ -164,7 +164,16 @@ pub async fn run_scheduler_with_cycle_tracker(
         // Drain any further notifications that arrived since the select fired so we run
         // one scheduling pass per *batch* of signals rather than one pass per signal.
         // This prevents a burst of 1000 NOTIFYs from triggering 1000 redundant cycles.
-        while let Ok(Some(_)) = listener.try_recv().await {
+        //
+        // We wrap try_recv() in a zero-duration timeout because sqlx 0.8.x's
+        // PgListener::try_recv() may await on the socket instead of returning Ok(None)
+        // immediately when no notification is buffered.  Without the timeout the loop
+        // would block indefinitely the first time the socket has no pending data,
+        // preventing schedule_new_deliveries from ever being called.
+        while matches!(
+            timeout(Duration::ZERO, listener.try_recv()).await,
+            Ok(Ok(Some(_)))
+        ) {
             // intentionally discarded — we just want to flush the buffer
         }
 
