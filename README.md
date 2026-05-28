@@ -12,6 +12,20 @@ delivers it with bounded retries and jittered exponential backoff. Multiple
 replicas can run safely against the same database — row-level `locked_until`
 prevents duplicate dispatch.
 
+## v1.0.0 — First stable release (2026-05-28)
+
+**[Download binaries or pull the Docker image →](https://github.com/volodymyrd/outbox-dispatcher/releases/tag/v1.0.0)**
+
+```bash
+docker pull ghcr.io/volodymyrd/outbox-dispatcher:latest
+```
+
+All eight implementation phases are complete and production-tested:
+- Managed and external completion modes, both smoke-tested end-to-end.
+- Multi-arch image: `linux/amd64`, `linux/arm64`, `darwin/arm64`.
+- Pre-built binaries for x86_64-linux, aarch64-linux, aarch64-darwin.
+- Admin HTTP API, Prometheus metrics, OpenTelemetry traces, retention worker.
+
 ## Why
 
 Implementing the transactional outbox pattern correctly is fiddly: you need a
