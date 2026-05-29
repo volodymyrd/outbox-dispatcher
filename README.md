@@ -154,6 +154,8 @@ deployment recipes.
 | [`docs/deployment.md`](docs/deployment.md) | Operators deploying the service |
 | [`docs/operations.md`](docs/operations.md) | Day-2 runbook, metrics, common issues |
 | [`docs/webhook-protocol.md`](docs/webhook-protocol.md) | Webhook receiver implementers |
+| [`ROADMAP.md`](ROADMAP.md) | What's planned for v1.1 and beyond |
+| [`RELEASING.md`](RELEASING.md) | Maintainers cutting a release |
 | [`CLAUDE.md`](CLAUDE.md) | Project conventions and key design notes |
 
 ## Development

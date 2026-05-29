@@ -3,7 +3,7 @@
 Two layers of local validation before tagging a release:
 
 1. **Automated Rust integration tests** — run from source against a throwaway Postgres container (testcontainers). No manual setup beyond Docker.
-2. **Manual walkthrough** — exercises the compiled binary against a persistent local Postgres and a live HTTP receiver, mirroring the production image smoke test described in `TODO/ship-v1.0.0.md`.
+2. **Manual walkthrough** — exercises the compiled binary against a persistent local Postgres and a live HTTP receiver, mirroring the published-image smoke test described in [`RELEASING.md`](RELEASING.md) §5.
 
 ---
 
