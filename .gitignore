@@ -11,3 +11,6 @@ envs/app_config_personal.toml
 # Added by cargo
 
 /target
+
+# /review agentic loop scratch cache
+.claude/.review-cache/
