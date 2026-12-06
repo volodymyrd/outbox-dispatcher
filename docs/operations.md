@@ -237,6 +237,14 @@ curl -H "Authorization: Bearer $ADMIN_TOKEN" \
 
 Removal of the corrupted row is an operator decision — the dispatcher never deletes events.
 
+### Startup refused: "the outbox schema is incomplete"
+
+Only with `database.schema_mode = "external"`. The dispatcher checked the application's database and found objects missing or unusable; the single error lists all of them (see [Schema ownership](#schema-ownership)).
+
+1. A migration of the current release has most likely not been added to, or not yet run by, the application. Compare with the SQL printed by `RUST_LOG=off outbox-dispatcher migrations dump` and add what is missing, then restart.
+2. An index reported as `INVALID` is either a `CREATE INDEX CONCURRENTLY` that is still running (check `SELECT * FROM pg_stat_progress_create_index;`: if a build is listed, wait for it to finish and restart the dispatcher) or the leftover of a failed one. Re-running the application's migration does not repair a failed build, because the migration is already recorded. Rebuild it by hand in a session with `SET statement_timeout = 0; SET lock_timeout = 0;`, as two separate statements: `DROP INDEX CONCURRENTLY IF EXISTS <name>;` then the index's `CREATE INDEX` statement from `RUST_LOG=off outbox-dispatcher migrations dump`, with `CONCURRENTLY` added on a live table. See [Migration 0002 and `CREATE INDEX CONCURRENTLY`](deployment.md#migration-0002-and-create-index-concurrently).
+3. If tables are reported as missing although they exist, they are probably in a schema that is not on the `search_path` of the dispatcher's database role (the dispatcher resolves names the way its own queries do, through the `search_path`).
+
 ## Commit-order safety
 
 `outbox_events.id` is allocated at INSERT, but a row only becomes visible at COMMIT, so publishers can commit out of id order. Transaction A inserts id 99 and stays open; transaction B inserts id 100 and commits; the scheduler schedules 100 and moves its cursor to 100; then A commits. A cursor-only scheduler would never see event 99.
@@ -291,6 +299,16 @@ The worker deletes `outbox_events` rows whose deliveries are all in a terminal s
 An event must have at least one delivery row to be eligible: an event that was never scheduled is never deleted, so a missed event cannot be silently discarded (see [Commit-order safety](#commit-order-safety)).
 
 Monitor via `outbox_retention_deletions_total{reason}` and `outbox_retention_oldest_event_age_seconds`.
+
+## Schema ownership
+
+`database.schema_mode` says who owns and migrates the outbox tables.
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `database.schema_mode` | `managed` | `managed`: the dispatcher runs its embedded migrations at startup (unless `--skip-migrations`) and refuses to start on a database whose `_sqlx_migrations` history is ahead of the binary. `external`: the application owns and migrates the tables; the dispatcher never reads or writes `_sqlx_migrations`, verifies at startup that every object it needs exists, and refuses the `migrate` subcommand. |
+
+Valid values are `managed` and `external` (lowercase). Override with `APP__DATABASE__SCHEMA_MODE`; a change takes effect after a restart. How to set up external mode, how to run migration `0002` and how to upgrade: [Sharing the application's database](deployment.md#sharing-the-applications-database-external-schema-mode).
 
 ## Config changes
 

@@ -5,6 +5,11 @@
 url = ""
 max_connections = 10
 acquire_timeout_secs = 10
+# Who owns and migrates the outbox tables. "managed": the dispatcher runs its own migrations at
+# startup. "external": the application owns them (e.g. inside its own sqlx migrations); the dispatcher
+# never touches _sqlx_migrations and only verifies at startup that the schema is complete.
+# See docs/deployment.md, "Sharing the application's database (external schema mode)".
+schema_mode = "managed"
 
 [dispatch]
 poll_interval_secs = 5

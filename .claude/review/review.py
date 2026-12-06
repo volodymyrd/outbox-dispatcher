@@ -1139,11 +1139,17 @@ def cmd_summary(a) -> None:
                   for f in feedback_files() if "## Dropped" in read(f))
     if dropped:
         notes.append(f"- Synthesis dropped {dropped} stale finding(s) over the run")
-    notes.append(f"- Another fix cycle: {'can be offered' if offer else 'not offered (' + why.replace('_', ' ') + ')'}")
+    if a.partial:
+        notes.append(f"- Partial: the run stopped before it finished (last ledger entry "
+                     f"`{ledger()[-1].kind}:{ledger()[-1].name}`); findings above are as of `{fb.name if fb else 'none'}` "
+                     f"and later in-flight passes are not reflected — resume with `/review --continue`")
+    else:
+        notes.append(f"- Another fix cycle: {'can be offered' if offer else 'not offered (' + why.replace('_', ' ') + ')'}")
     L += ["", "## Notes", ""] + notes
     out = CACHE / "summary.md"
     out.write_text("\n".join(L) + "\n")
-    append_ledger("finish", outcome, OPEN=c["OPEN"])
+    if not a.partial:
+        append_ledger("finish", outcome, OPEN=c["OPEN"])
     emit(OUTCOME=outcome, OPEN=c["OPEN"], CRITICAL=c["CRITICAL"], HIGH=c["HIGH"], DECISIONS=c["DECISIONS"],
          INCOMPLETE="yes" if incomplete else "no", OFFER_EXTRA="yes" if offer else "no",
          REPORT=rep.get("REPORT", "none"), SUMMARY=out)
@@ -1356,6 +1362,8 @@ def main() -> None:
     s = sub.add_parser("summary", help="write summary.md for the main conversation")
     s.add_argument("--outcome", required=True)
     s.add_argument("--report", default="")
+    s.add_argument("--partial", action="store_true",
+                   help="the run stopped early: write summary.md without recording a finish")
     s.set_defaults(fn=cmd_summary)
     s = sub.add_parser("decisions", help="findings waiting for an owner decision")
     s.set_defaults(fn=cmd_decisions)
