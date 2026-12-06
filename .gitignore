@@ -14,3 +14,4 @@ envs/app_config_personal.toml
 
 # /review agentic loop scratch cache
 .claude/.review-cache/
+code-review/
