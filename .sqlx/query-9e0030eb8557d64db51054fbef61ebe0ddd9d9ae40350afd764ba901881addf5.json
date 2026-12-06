@@ -1,0 +1,97 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            WITH recent AS MATERIALIZED (\n                SELECT w.id, w.event_id\n                FROM outbox_events w\n                WHERE w.created_at >= now() - make_interval(secs => $3)\n                  -- `+ 0` keeps the keyset bounds out of the primary-key index, so even a\n                  -- generic plan scans idx_outbox_events_created_at (a PK range scan with\n                  -- $1 = 0 walks the whole table).\n                  AND w.id + 0 > $1\n                  AND w.id + 0 <= $2\n            )\n            SELECT\n                e.id,\n                e.event_id,\n                e.kind,\n                e.aggregate_type,\n                e.aggregate_id,\n                e.payload,\n                e.metadata,\n                e.callbacks,\n                e.actor_id,\n                e.correlation_id,\n                e.causation_id,\n                e.created_at,\n                octet_length(e.payload::text)::bigint AS \"payload_size_bytes!\"\n            FROM recent r\n            JOIN outbox_events e ON e.id = r.id\n            WHERE r.id > $1\n              AND r.id <= $2\n              AND NOT EXISTS (\n                  SELECT 1\n                  FROM outbox_deliveries d\n                  WHERE d.event_id = r.event_id\n              )\n            ORDER BY r.id\n            LIMIT $4\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "event_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "kind",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "aggregate_type",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "aggregate_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 5,
+        "name": "payload",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 6,
+        "name": "metadata",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 7,
+        "name": "callbacks",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 8,
+        "name": "actor_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 9,
+        "name": "correlation_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 10,
+        "name": "causation_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 11,
+        "name": "created_at",
+        "type_info": "Timestamptz"
+      },
+      {
+        "ordinal": 12,
+        "name": "payload_size_bytes!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Float8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      false,
+      null
+    ]
+  },
+  "hash": "9e0030eb8557d64db51054fbef61ebe0ddd9d9ae40350afd764ba901881addf5"
+}

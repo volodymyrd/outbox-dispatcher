@@ -367,6 +367,16 @@ mod tests {
             Ok(vec![])
         }
 
+        async fn fetch_unscheduled_events(
+            &self,
+            _: i64,
+            _: i64,
+            _: Duration,
+            _: i64,
+        ) -> Result<Vec<RawEvent>> {
+            Ok(vec![])
+        }
+
         async fn ensure_deliveries(&self, _: Uuid, _: &[CallbackTarget]) -> Result<()> {
             Ok(())
         }

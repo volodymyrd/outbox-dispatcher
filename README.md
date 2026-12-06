@@ -39,6 +39,10 @@ single binary so publishing services only need to `INSERT` into one table.
   ±25% jittered exponential backoff.
 - **Multi-replica safe** — row-level `locked_until` and `FOR UPDATE SKIP LOCKED`
   prevent duplicate dispatch across replicas.
+- **Commit-order safe scheduling** — publishing transactions can commit out of
+  `id` order; a periodic lookback sweep schedules events the high-water cursor
+  already passed, so none are skipped
+  ([details](docs/operations.md#commit-order-safety)).
 - **Two completion modes** — `managed` (dispatcher marks the row done on 2xx)
   and `external` (receiver writes `processed_at` asynchronously).
 - **HMAC-SHA256 signing** — keys rotated via config + env-var indirection;
@@ -115,6 +119,18 @@ Two example configs ship with the project:
 - `examples/config.minimal.toml` — dev / low-traffic, no signing.
 - `examples/config.production.toml` — fully populated production template.
 
+Scheduling safety is controlled by two `[dispatch]` keys, both optional:
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `schedule_lookback_secs` | `600` (or twice the worst-case sweep gap if larger) | How far back the sweep looks for events committed behind the cursor. `0` disables it. |
+| `schedule_lookback_interval_secs` | `30` | How often the sweep runs. Must be >= 5, and `schedule_lookback_secs` must exceed `schedule_lookback_interval_secs + poll_interval_secs` plus one dispatch cycle (`ceil(batch_size / dispatch_concurrency) × 300`, the per-callback `timeout_seconds` ceiling). |
+
+An event is scheduled if its publishing transaction commits within
+`schedule_lookback_secs`, minus the longest gap between sweeps (see operations.md), of the event's `created_at`; anything older is
+recovered with `outbox-dispatcher rescan --since`. See
+[`docs/operations.md`](docs/operations.md#commit-order-safety).
+
 ## Webhook protocol
 
 The dispatcher POSTs JSON to each callback URL with these reserved headers:
@@ -146,6 +162,14 @@ Full protocol and edge cases: [`docs/webhook-protocol.md`](docs/webhook-protocol
 See [`docs/operations.md`](docs/operations.md) for the runbook and
 [`docs/deployment.md`](docs/deployment.md) for Docker / Cloud Run / Kubernetes
 deployment recipes.
+
+## Upgrading
+
+**To 1.0.1:** run `outbox-dispatcher migrate` *before* deploying 1.0.1. It adds
+an index on `outbox_events (created_at)` (built with `CREATE INDEX CONCURRENTLY`,
+so publishers are not blocked). If that concurrent build fails, run `migrate`
+again: it rebuilds an `INVALID` or missing index automatically, unless another index build is running at that moment, in which case it logs a warning and skips the rebuild. See
+[`docs/deployment.md`](docs/deployment.md#upgrading-to-101).
 
 ## Documentation
 

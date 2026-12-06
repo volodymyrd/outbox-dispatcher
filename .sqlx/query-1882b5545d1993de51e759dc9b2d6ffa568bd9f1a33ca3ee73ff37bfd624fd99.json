@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT NOT EXISTS (\n               SELECT 1\n               FROM pg_index i\n               JOIN pg_class c ON c.oid = i.indexrelid\n               WHERE i.indrelid = 'outbox_events'::regclass\n                 AND c.relname = 'idx_outbox_events_created_at'\n                 AND i.indisvalid\n           ) AS \"needs_rebuild!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "needs_rebuild!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "1882b5545d1993de51e759dc9b2d6ffa568bd9f1a33ca3ee73ff37bfd624fd99"
+}

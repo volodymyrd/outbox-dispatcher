@@ -20,6 +20,12 @@ pub struct DispatchConfig {
     pub dispatch_concurrency: usize,
     /// Maximum number of new events to fetch and schedule per scheduling cycle.
     pub schedule_batch_size: i64,
+    /// How far back (by `created_at`, on database time) the lookback sweep re-examines events
+    /// the cursor has already passed but that still have no delivery rows.
+    /// `Duration::ZERO` disables the sweep.
+    pub schedule_lookback: Duration,
+    /// How often the lookback sweep runs while it is enabled.
+    pub schedule_lookback_interval: Duration,
     /// Default maximum retry attempts for a callback before dead-lettering.
     pub max_attempts: u32,
     /// Default backoff schedule for retries.
@@ -53,6 +59,17 @@ impl Default for DispatchConfig {
             batch_size: 50,
             dispatch_concurrency: DEFAULT_DISPATCH_CONCURRENCY,
             schedule_batch_size: DEFAULT_SCHEDULE_BATCH_SIZE as i64,
+            // Same auto-sizing as DispatchSettings::effective_schedule_lookback_secs for
+            // these defaults: max(600, 2 x (interval + poll + ceil(50 / concurrency) x 300)).
+            schedule_lookback: Duration::from_secs(DEFAULT_SCHEDULE_LOOKBACK_SECS.max(
+                2 * (DEFAULT_SCHEDULE_LOOKBACK_INTERVAL_SECS
+                    + 5
+                    + 50_u64.div_ceil(DEFAULT_DISPATCH_CONCURRENCY as u64)
+                        * MAX_HANDLER_TIMEOUT_SECS),
+            )),
+            schedule_lookback_interval: Duration::from_secs(
+                DEFAULT_SCHEDULE_LOOKBACK_INTERVAL_SECS,
+            ),
             max_attempts: 6,
             backoff: vec![
                 Duration::from_secs(30),
@@ -131,6 +148,8 @@ pub struct LogConfig {
 
 const DEFAULT_MAX_CALLBACKS_PER_EVENT: u32 = 32;
 const DEFAULT_SCHEDULE_BATCH_SIZE: u32 = 500;
+const DEFAULT_SCHEDULE_LOOKBACK_SECS: u64 = 600;
+const DEFAULT_SCHEDULE_LOOKBACK_INTERVAL_SECS: u64 = 30;
 const DEFAULT_DISPATCH_CONCURRENCY: usize = 16;
 
 fn default_max_callbacks_per_event() -> u32 {
@@ -139,6 +158,10 @@ fn default_max_callbacks_per_event() -> u32 {
 
 fn default_schedule_batch_size() -> u32 {
     DEFAULT_SCHEDULE_BATCH_SIZE
+}
+
+fn default_schedule_lookback_interval_secs() -> u64 {
+    DEFAULT_SCHEDULE_LOOKBACK_INTERVAL_SECS
 }
 
 fn default_dispatch_concurrency() -> usize {
@@ -160,6 +183,18 @@ pub struct DispatchSettings {
     /// Maximum number of new events to fetch per scheduling cycle.
     #[serde(default = "default_schedule_batch_size")]
     pub schedule_batch_size: u32,
+    /// Lookback window, in seconds, of the commit-order sweep that schedules recent events the
+    /// cursor already passed (their publishing transaction committed out of id order).
+    /// Unset: 600, or twice the worst-case gap between sweeps when that is larger. `0` disables
+    /// the sweep.
+    #[serde(default)]
+    pub schedule_lookback_secs: Option<u64>,
+    /// How often the commit-order sweep runs, in seconds. Defaults to 30; must be >= 5 while the
+    /// sweep is enabled, and `schedule_lookback_secs` must exceed this interval +
+    /// `poll_interval_secs` + one dispatch cycle (`ceil(batch_size / dispatch_concurrency) ×
+    /// MAX_HANDLER_TIMEOUT_SECS`).
+    #[serde(default = "default_schedule_lookback_interval_secs")]
+    pub schedule_lookback_interval_secs: u64,
     pub max_attempts: u32,
     pub backoff_secs: Vec<u64>,
     pub handler_timeout_secs: u64,
@@ -185,6 +220,29 @@ pub struct DispatchSettings {
     pub max_callbacks_per_event: u32,
 }
 
+impl DispatchSettings {
+    /// Worst-case gap between two lookback sweeps: dispatch_due runs inline between sweeps
+    /// and waits for every in-flight call, each bounded by its per-callback timeout
+    /// (`timeout_seconds`, capped at MAX_HANDLER_TIMEOUT_SECS), not by the default.
+    fn max_lookback_sweep_gap_secs(&self) -> u64 {
+        let dispatch_rounds = u64::try_from(self.batch_size)
+            .unwrap_or(0)
+            .div_ceil(self.dispatch_concurrency.max(1) as u64);
+        let max_call_secs = self.handler_timeout_secs.max(MAX_HANDLER_TIMEOUT_SECS);
+        self.schedule_lookback_interval_secs
+            .saturating_add(self.poll_interval_secs)
+            .saturating_add(dispatch_rounds.saturating_mul(max_call_secs))
+    }
+
+    pub fn effective_schedule_lookback_secs(&self) -> u64 {
+        self.schedule_lookback_secs.unwrap_or_else(|| {
+            DEFAULT_SCHEDULE_LOOKBACK_SECS
+                .max(self.max_lookback_sweep_gap_secs().saturating_mul(2))
+                .min(MAX_SCHEDULE_LOOKBACK_SECS)
+        })
+    }
+}
+
 impl From<DispatchSettings> for DispatchConfig {
     fn from(s: DispatchSettings) -> Self {
         Self {
@@ -192,6 +250,8 @@ impl From<DispatchSettings> for DispatchConfig {
             batch_size: s.batch_size,
             dispatch_concurrency: s.dispatch_concurrency,
             schedule_batch_size: s.schedule_batch_size as i64,
+            schedule_lookback: Duration::from_secs(s.effective_schedule_lookback_secs()),
+            schedule_lookback_interval: Duration::from_secs(s.schedule_lookback_interval_secs),
             max_attempts: s.max_attempts,
             backoff: s
                 .backoff_secs
@@ -407,6 +467,8 @@ pub struct AppConfig {
 const MIN_PAYLOAD_SIZE_BYTES: i64 = 1_024;
 const MAX_PAYLOAD_SIZE_BYTES: i64 = 100 * 1_024 * 1_024;
 const MIN_SWEEP_INTERVAL_SECS: u64 = 10;
+const MIN_SCHEDULE_LOOKBACK_INTERVAL_SECS: u64 = 5;
+const MAX_SCHEDULE_LOOKBACK_SECS: u64 = 7 * 24 * 60 * 60;
 const MIN_RETENTION_CLEANUP_SECS: u64 = 60;
 const MAX_RETENTION_BATCH: u64 = 10_000;
 const MIN_STATS_SAMPLE_INTERVAL_SECS: u64 = 10;
@@ -472,6 +534,45 @@ impl AppConfig {
         }
         if self.dispatch.schedule_batch_size == 0 {
             errors.push("dispatch.schedule_batch_size must be > 0".to_string());
+        }
+        let lookback_secs = self.dispatch.effective_schedule_lookback_secs();
+        if lookback_secs > MAX_SCHEDULE_LOOKBACK_SECS {
+            errors.push(format!(
+                "dispatch.schedule_lookback_secs must be <= {MAX_SCHEDULE_LOOKBACK_SECS} (7 days)"
+            ));
+        }
+        if lookback_secs > 0 {
+            if self.dispatch.schedule_lookback_interval_secs < MIN_SCHEDULE_LOOKBACK_INTERVAL_SECS {
+                errors.push(format!(
+                    "dispatch.schedule_lookback_interval_secs must be >= \
+                     {MIN_SCHEDULE_LOOKBACK_INTERVAL_SECS} while dispatch.schedule_lookback_secs > 0 \
+                     (set schedule_lookback_secs = 0 to disable the lookback sweep)"
+                ));
+            } else {
+                let max_sweep_gap = self.dispatch.max_lookback_sweep_gap_secs();
+                if max_sweep_gap >= lookback_secs {
+                    let remedy = if max_sweep_gap >= MAX_SCHEDULE_LOOKBACK_SECS {
+                        "no schedule_lookback_secs within the 7-day maximum can cover it; lower \
+                         batch_size, raise dispatch_concurrency, or set \
+                         schedule_lookback_secs = 0 to disable the sweep"
+                    } else {
+                        "raise schedule_lookback_secs or shrink the gap"
+                    };
+                    errors.push(format!(
+                        "dispatch.schedule_lookback_secs ({}) must be > the worst-case gap between \
+                         lookback sweeps ({max_sweep_gap}s = schedule_lookback_interval_secs ({}) + \
+                         poll_interval_secs ({}) + ceil(batch_size ({}) / dispatch_concurrency ({})) x \
+                         max callback timeout_seconds ({})); otherwise an event whose transaction commits \
+                         just after a sweep ages out of the window before the next one; {remedy}",
+                        lookback_secs,
+                        self.dispatch.schedule_lookback_interval_secs,
+                        self.dispatch.poll_interval_secs,
+                        self.dispatch.batch_size,
+                        self.dispatch.dispatch_concurrency,
+                        self.dispatch.handler_timeout_secs.max(MAX_HANDLER_TIMEOUT_SECS)
+                    ));
+                }
+            }
         }
         if self.dispatch.max_attempts == 0 {
             errors.push("dispatch.max_attempts must be > 0".to_string());
@@ -993,6 +1094,157 @@ filter = "info"
         cfg.dispatch.schedule_batch_size = 0;
         let errs = cfg.validate().unwrap_err();
         assert!(errs.0.iter().any(|e| e.contains("schedule_batch_size")));
+    }
+
+    // ── Commit-order lookback sweep settings ──────────────────────────────────
+
+    #[test]
+    fn test_schedule_lookback_defaults_when_absent() {
+        // full_toml() omits both keys: a pre-1.0.1 config must keep deserializing and
+        // must get the sweep enabled with the documented defaults.
+        let cfg = build_config(full_toml());
+        assert_eq!(cfg.dispatch.schedule_lookback_secs, None);
+        assert_eq!(cfg.dispatch.schedule_lookback_interval_secs, 30);
+        assert!(cfg.validate().is_ok());
+
+        let dc = DispatchConfig::from(cfg.dispatch);
+        assert_eq!(dc.schedule_lookback, Duration::from_secs(3070));
+        assert_eq!(dc.schedule_lookback_interval, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn test_dispatch_config_default_enables_lookback_sweep() {
+        let dc = DispatchConfig::default();
+        assert_eq!(dc.schedule_lookback, Duration::from_secs(2470));
+        assert_eq!(dc.schedule_lookback_interval, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn test_schedule_lookback_from_toml() {
+        let cfg: AppConfig = config::Config::builder()
+            .add_source(config::File::from_str(
+                full_toml(),
+                config::FileFormat::Toml,
+            ))
+            .add_source(config::File::from_str(
+                "[dispatch]\nschedule_lookback_secs = 120\nschedule_lookback_interval_secs = 15",
+                config::FileFormat::Toml,
+            ))
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        assert_eq!(cfg.dispatch.schedule_lookback_secs, Some(120));
+        assert_eq!(cfg.dispatch.schedule_lookback_interval_secs, 15);
+
+        let dc = DispatchConfig::from(cfg.dispatch);
+        assert_eq!(dc.schedule_lookback, Duration::from_secs(120));
+        assert_eq!(dc.schedule_lookback_interval, Duration::from_secs(15));
+    }
+
+    #[test]
+    fn test_schedule_lookback_env_override_disables_sweep() {
+        // Mirrors the `APP__DISPATCH__SCHEDULE_LOOKBACK_SECS=0` layer that
+        // `AppConfig::load` adds on top of the files, without touching the process env.
+        let env = config::Environment::with_prefix("APP")
+            .separator("__")
+            .source(Some(HashMap::from([(
+                "APP__DISPATCH__SCHEDULE_LOOKBACK_SECS".to_string(),
+                "0".to_string(),
+            )])));
+        let cfg: AppConfig = config::Config::builder()
+            .add_source(config::File::from_str(
+                full_toml(),
+                config::FileFormat::Toml,
+            ))
+            .add_source(env)
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        assert_eq!(cfg.dispatch.schedule_lookback_secs, Some(0));
+        assert!(cfg.validate().is_ok());
+        assert_eq!(
+            DispatchConfig::from(cfg.dispatch).schedule_lookback,
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn test_validate_schedule_lookback_disabled_ignores_interval() {
+        let mut cfg = build_config(full_toml());
+        cfg.dispatch.schedule_lookback_secs = Some(0);
+        cfg.dispatch.schedule_lookback_interval_secs = 0;
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn test_validate_schedule_lookback_interval_zero_when_enabled() {
+        let mut cfg = build_config(full_toml());
+        cfg.dispatch.schedule_lookback_secs = Some(600);
+        cfg.dispatch.schedule_lookback_interval_secs = 0;
+        let errs = cfg.validate().unwrap_err();
+        assert!(
+            errs.0
+                .iter()
+                .any(|e| e.contains("schedule_lookback_interval_secs must be >= 5"))
+        );
+    }
+
+    #[test]
+    fn test_validate_schedule_lookback_interval_above_lookback() {
+        let mut cfg = build_config(full_toml());
+        cfg.dispatch.schedule_lookback_secs = Some(20);
+        cfg.dispatch.schedule_lookback_interval_secs = 21;
+        let errs = cfg.validate().unwrap_err();
+        assert!(
+            errs.0
+                .iter()
+                .any(|e| e.contains("schedule_lookback_interval_secs (21)"))
+        );
+    }
+
+    #[test]
+    fn test_validate_schedule_lookback_interval_equal_to_lookback() {
+        let mut cfg = build_config(full_toml());
+        cfg.dispatch.schedule_lookback_secs = Some(30);
+        cfg.dispatch.schedule_lookback_interval_secs = 30;
+        let errs = cfg.validate().unwrap_err();
+        assert!(
+            errs.0
+                .iter()
+                .any(|e| e.contains("schedule_lookback_interval_secs (30)"))
+        );
+    }
+
+    #[test]
+    fn test_validate_schedule_lookback_interval_plus_poll_at_boundary() {
+        let mut cfg = build_config(full_toml());
+        cfg.dispatch.poll_interval_secs = 5;
+        cfg.dispatch.schedule_lookback_secs = Some(1536);
+        cfg.dispatch.schedule_lookback_interval_secs = 30;
+        assert!(cfg.validate().is_ok());
+        cfg.dispatch.schedule_lookback_secs = Some(1535);
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn test_validate_schedule_lookback_above_maximum() {
+        let mut cfg = build_config(full_toml());
+        cfg.dispatch.schedule_lookback_secs = Some(MAX_SCHEDULE_LOOKBACK_SECS + 1);
+        let errs = cfg.validate().unwrap_err();
+        assert!(
+            errs.0
+                .iter()
+                .any(|e| e.contains("schedule_lookback_secs must be <="))
+        );
+    }
+
+    #[test]
+    fn test_validate_schedule_lookback_at_maximum() {
+        let mut cfg = build_config(full_toml());
+        cfg.dispatch.schedule_lookback_secs = Some(MAX_SCHEDULE_LOOKBACK_SECS);
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]
@@ -1535,6 +1787,15 @@ filter = "info"
         let mut cfg = build_config(full_toml());
         cfg.dispatch.handler_timeout_secs = MAX_HANDLER_TIMEOUT_SECS;
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn test_validate_unset_lookback_adapts_to_max_handler_timeout() {
+        let mut cfg = build_config(full_toml());
+        cfg.dispatch.handler_timeout_secs = MAX_HANDLER_TIMEOUT_SECS;
+        assert!(cfg.validate().is_ok());
+        let gap = cfg.dispatch.max_lookback_sweep_gap_secs();
+        assert_eq!(cfg.dispatch.effective_schedule_lookback_secs(), 2 * gap);
     }
 
     #[test]

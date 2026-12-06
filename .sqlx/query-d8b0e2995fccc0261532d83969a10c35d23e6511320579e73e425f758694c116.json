@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT COALESCE(MAX(id), 0) AS \"id!\" FROM outbox_events WHERE created_at < $1",
+  "query": "SELECT COALESCE(MIN(id) - 1, (SELECT MAX(id) FROM outbox_events), 0) AS \"id!\"\n                   FROM outbox_events WHERE created_at >= $1",
   "describe": {
     "columns": [
       {
@@ -18,5 +18,5 @@
       null
     ]
   },
-  "hash": "c62c147aa6ce5e3444c805b86b3a051f1c3b3903649cdd56e291088be989ca33"
+  "hash": "d8b0e2995fccc0261532d83969a10c35d23e6511320579e73e425f758694c116"
 }

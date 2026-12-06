@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n               SELECT 1\n               FROM pg_stat_progress_create_index p\n               WHERE p.pid <> pg_backend_pid()\n                 AND p.datname = current_database()\n                 AND (p.relid = 'outbox_events'::regclass OR p.relid IS NULL)\n           ) AS \"busy!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "busy!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "af325e6f6f1f34a4985686a9cb0b088c82007f8bb663a8a2fe52048eb75e1089"
+}

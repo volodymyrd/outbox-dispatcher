@@ -18,7 +18,8 @@ User-facing entry points:
 outbox-dispatcher/
 ├── Cargo.toml                    # workspace root
 ├── migrations/
-│   └── 0001_initial_schema.sql   # V1 schema (both tables, indexes, pg_notify trigger)
+│   ├── 0001_initial_schema.sql   # V1 schema (both tables, indexes, pg_notify trigger)
+│   └── 0002_events_created_at_index.sql  # created_at index for the lookback sweep (no-transaction)
 ├── crates/
 │   ├── core/          (outbox-dispatcher-core)        — library: Repo trait, PgRepo, schema types, retry, config
 │   ├── http-callback/ (outbox-dispatcher-http-callback) — HTTP webhook delivery + HMAC signing
@@ -53,7 +54,7 @@ cargo sort --workspace
 | `crates/core/src/retry.rs`            | `compute_next_available_at` (backoff + jitter)                         |
 | `crates/core/src/callbacks.rs`        | `parse_callbacks`, structural validation, SSRF denylist                |
 | `crates/core/src/dispatch.rs`         | Dispatch loop (`dispatch_due`, `dispatch_one`)                         |
-| `crates/core/src/scheduler.rs`        | LISTEN/NOTIFY-driven main loop, cursor recovery                        |
+| `crates/core/src/scheduler.rs`        | LISTEN/NOTIFY-driven main loop, cursor recovery, lookback sweep        |
 | `crates/core/src/timeout_sweep.rs`    | External-completion timeout sweeper                                    |
 | `crates/core/src/retention.rs`        | Opt-in retention worker                                                |
 | `crates/core/src/metrics.rs`          | Prometheus metric helpers (all `outbox_*` names live here)             |
@@ -63,6 +64,7 @@ cargo sort --workspace
 | `crates/admin-api/src/auth.rs`        | Bearer-token middleware via `subtle` constant-time compare             |
 | `crates/bin/src/main.rs`              | CLI entry point, migration runner, service bootstrap                   |
 | `migrations/0001_initial_schema.sql`  | Complete V1 schema                                                     |
+| `migrations/0002_events_created_at_index.sql` | `created_at` index used by the lookback sweep                  |
 
 ## Local database (Docker)
 
@@ -126,12 +128,37 @@ cargo test --test '*'
 - `signing_key_id` is resolved at **dispatch time**, not schedule time (tolerates deploy skew).
 - `locked_until` prevents duplicate dispatch across replicas; committed before the HTTP call.
 - **sqlx offline mode**: `.sqlx/` cache is checked in; builds work without `DATABASE_URL`. Regenerate after any query change with `cargo sqlx prepare --workspace`.
-- **Migration locking**: `MIGRATOR.run()` already takes its own Postgres advisory lock internally on its own connection. Do **not** wrap it manually with `pg_advisory_lock` via `.execute(pool)` — the pool hands out a different connection each call, so the lock is held on a connection that no longer participates in the migration.
+- **Commit-order safety**: `outbox_events.id` is allocated at INSERT but visible at COMMIT, so the high-water cursor can pass an id whose transaction commits later. `schedule_missed_events` (startup + every `dispatch.schedule_lookback_interval_secs`) schedules events with `id <= cursor`, `created_at` within `dispatch.schedule_lookback_secs` (DB time) and no delivery rows, through the same `schedule_event` path as the cursor fast path. This relies on every scheduling path writing at least one delivery row and on all delivery inserts being `ON CONFLICT DO NOTHING`. Retention therefore requires an event to have a delivery row before deleting it, and `recover_cursor` takes the max event id over the newest 1000 delivery rows (a sweep inserts delivery rows for *older* events).
+- **No-transaction migrations**: a migration whose file starts with the exact line `-- no-transaction` runs outside a transaction (sqlx checks `starts_with`). `0002` needs it for `CREATE INDEX CONCURRENTLY`. New migration files are not tracked by `sqlx::migrate!` on stable (no `build.rs`), so `touch` the file with the macro (e.g. `crates/bin/src/main.rs`) after adding one in an incremental build.
+- **Migration locking**: `run_migrations` takes `MIGRATION_ADVISORY_LOCK_ID` on one **detached** connection (closed afterwards, so the session lock never lingers in the pool) and runs `MIGRATOR.run(&mut *conn)` on that same connection. Acquire it by polling `pg_try_advisory_lock`, never a blocking `pg_advisory_lock`: a parked waiter holds a snapshot that `CREATE INDEX CONCURRENTLY` (0002) waits on, which deadlocks the build. Never take the lock via `.execute(pool)` — the pool hands out a different connection each call. After migrating, still under the lock, startup rebuilds `idx_outbox_events_created_at` automatically if it is INVALID or missing (`DROP INDEX CONCURRENTLY IF EXISTS` then `CREATE INDEX CONCURRENTLY`, two statements). The migration session sets both `statement_timeout = 0` and `lock_timeout = 0`: CONCURRENTLY waits on older transactions through lock waits that `lock_timeout` would cancel, leaving an INVALID index. If another session is building an index (`pg_stat_progress_create_index`), the rebuild is skipped with a warning instead of dropping that build. `DELETE FROM _sqlx_migrations` is only for downgrade steps.
 - **Downgrade guard**: `validate_schema` queries `_sqlx_migrations`; treat Postgres SQLSTATE `42P01` (undefined_table) as "no migrations applied" so `--skip-migrations` works on a fresh DB.
 - **HMAC body bytes**: feed the raw payload to HMAC via `mac.update(body)`. Never `String::from_utf8_lossy(body)` (mutates non-UTF-8 with U+FFFD) or `format!("{ts}.{body}")` (allocates the full payload). Stream `format!("{ts}.")` then `body`.
 - **Retry index guard**: clamp with `attempt.max(1) as usize - 1` before indexing the backoff schedule — `(attempt - 1) as usize` silently wraps to `usize::MAX` if `attempt == 0` and pegs to the longest backoff.
 - **Session-bound state**: advisory locks, `SET LOCAL`, and `LISTEN` are tied to the underlying `PgConnection`. Acquire from `pool.acquire()` and reuse the same `&mut conn` for the whole sequence — never `.execute(pool)` in pieces.
 - **Dispatch concurrency**: `dispatch.dispatch_concurrency` must be ≤ `database.max_connections`; validated at startup.
+
+## Change checklist (lessons from the 1.0.1 review: 66 findings)
+
+- **Risky changes need failure cases before code.** For migrations, locks, startup, and concurrency: first write down
+  what happens on each of these, then give each one a test or a documented recovery:
+  - a timeout (`statement_timeout` / `lock_timeout`);
+  - the process killed mid-step;
+  - the previous version still running (rolling deploy);
+  - two replicas starting at once;
+  - a re-run after a partial failure.
+- **Recovery text must work from the state the failure leaves behind.** Example: "drop the index and re-run the
+  migration" is wrong, because sqlx has already recorded the migration, so a re-run does nothing. Write the exact
+  SQL that fixes the state.
+- **One source of truth for config facts.** Defaults and validation rules live in `config.rs` (the field doc plus
+  `validate`) and in the `docs/operations.md` config table. Other docs link to that table rather than repeating
+  numbers. After changing a key, run `grep -rn '<key>' --include='*.md' --include='*.toml' .` and fix every hit.
+  Commented-out example values in `envs/` and `examples/` must pass validation too.
+- **`.sqlx/` cache:** after `cargo sqlx prepare --workspace`, run `git status --short .sqlx`, then `git add` the
+  new files and `git rm` the removed ones. An untracked cache entry passes locally but breaks CI.
+- **Tests in `crates/bin/src/main.rs`** run only under `cargo test --workspace` or `--bins`, not under
+  `--test '*'`. Run the full workspace command before handing off.
+- **Review fixes stay minimal.** A review fix must not add behaviour, such as a new default or an automatic repair,
+  unless the owner decides it. Each addition triggers another round of findings.
 
 ## Code Conventions
 

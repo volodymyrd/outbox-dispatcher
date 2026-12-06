@@ -10,6 +10,7 @@
 //! | Metric | Type | Labels |
 //! |---|---|---|
 //! | `outbox_events_total` | counter | `kind` |
+//! | `outbox_missed_events_total` | counter | — |
 //! | `outbox_deliveries_total` | counter | `callback`, `mode`, `result` |
 //! | `outbox_dispatch_duration_seconds` | histogram | `callback`, `mode` |
 //! | `outbox_lag_seconds` | gauge | — |
@@ -32,6 +33,7 @@
 // ── Metric names ───────────────────────────────────────────────────────────────
 
 pub const EVENTS_TOTAL: &str = "outbox_events_total";
+pub const MISSED_EVENTS_TOTAL: &str = "outbox_missed_events_total";
 pub const DELIVERIES_TOTAL: &str = "outbox_deliveries_total";
 pub const DISPATCH_DURATION_SECONDS: &str = "outbox_dispatch_duration_seconds";
 pub const LAG_SECONDS: &str = "outbox_lag_seconds";
@@ -76,6 +78,7 @@ pub mod stage {
     pub const DISPATCH: &str = "dispatch";
     pub const SWEEP: &str = "sweep";
     pub const RETENTION: &str = "retention";
+    pub const LOOKBACK: &str = "lookback";
 }
 
 // ── Emit helpers ───────────────────────────────────────────────────────────────
@@ -84,6 +87,13 @@ pub mod stage {
 #[inline]
 pub fn inc_events_total(kind: &str) {
     metrics::counter!(EVENTS_TOTAL, "kind" => kind.to_owned()).increment(1);
+}
+
+/// Increment `outbox_missed_events_total`: the lookback sweep scheduled an event the
+/// cursor had already passed (its publishing transaction committed out of id order).
+#[inline]
+pub fn inc_missed_events_total() {
+    metrics::counter!(MISSED_EVENTS_TOTAL).increment(1);
 }
 
 /// Increment `outbox_deliveries_total{callback, mode, result}`.
@@ -266,6 +276,11 @@ mod tests {
     }
 
     #[test]
+    fn inc_missed_events_total_does_not_panic() {
+        inc_missed_events_total();
+    }
+
+    #[test]
     fn inc_deliveries_total_does_not_panic() {
         inc_deliveries_total("welcome_email", "managed", result::OK);
     }
@@ -358,6 +373,7 @@ mod tests {
     #[test]
     fn inc_corrupted_rows_total_does_not_panic() {
         inc_corrupted_rows_total(stage::SCHEDULE);
+        inc_corrupted_rows_total(stage::LOOKBACK);
     }
 
     #[test]

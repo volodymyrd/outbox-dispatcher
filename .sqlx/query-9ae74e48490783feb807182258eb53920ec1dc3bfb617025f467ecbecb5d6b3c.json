@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT COALESCE(MAX(e.id), 0) AS \"cursor!\"\n            FROM outbox_events e\n            JOIN (\n                SELECT d.event_id\n                FROM outbox_deliveries d\n                ORDER BY d.id DESC\n                LIMIT 1000\n            ) recent ON recent.event_id = e.event_id\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "cursor!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "9ae74e48490783feb807182258eb53920ec1dc3bfb617025f467ecbecb5d6b3c"
+}

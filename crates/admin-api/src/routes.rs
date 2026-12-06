@@ -301,6 +301,16 @@ mod tests {
             Ok(vec![])
         }
 
+        async fn fetch_unscheduled_events(
+            &self,
+            _after_id: i64,
+            _max_id: i64,
+            _lookback: Duration,
+            _limit: i64,
+        ) -> outbox_dispatcher_core::error::Result<Vec<RawEvent>> {
+            Ok(vec![])
+        }
+
         async fn ensure_deliveries(
             &self,
             _event_id: Uuid,
