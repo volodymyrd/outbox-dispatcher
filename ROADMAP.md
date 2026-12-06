@@ -9,6 +9,34 @@ unless explicitly called out as a v2 candidate.
 
 ---
 
+## Patch — v1.0.1
+
+Bug-fix release; no schema or protocol break (one additive index migration).
+
+- **Commit-order safety.** `outbox_events.id` is allocated at INSERT but a row
+  only becomes visible at COMMIT, so an event whose transaction committed after
+  a higher-id event was skipped by the scheduler's high-water cursor and never
+  scheduled. The scheduler now also runs a lookback sweep that schedules recent
+  events behind the cursor that have no delivery rows: once at startup and then
+  every `dispatch.schedule_lookback_interval_secs` (default 30), over a window
+  of `dispatch.schedule_lookback_secs` (default 600, or twice the worst-case gap
+  between sweeps when that is larger; `0` disables). New counter
+  `outbox_missed_events_total`. Details: `docs/operations.md`
+  (*Commit-order safety*).
+- **Retention guard.** The retention worker no longer deletes an event that has
+  no delivery rows, so a never-scheduled event is never silently discarded.
+- **Cursor recovery.** `recover_cursor` takes the highest event id over the most
+  recent 1000 delivery rows instead of the single newest row, so a sweep that
+  schedules an older event cannot move the cursor backwards on restart.
+- **Migration `0002`.** Adds `idx_outbox_events_created_at` (built
+  `CONCURRENTLY`). Run `migrate` before deploying 1.0.1; see
+  `docs/deployment.md` (*Upgrading to 1.0.1*).
+- **Cloud Run docs.** The deployment guide no longer claims free-tier
+  compatibility or scale-to-zero: the dispatcher is a long-running worker and
+  needs `--min-instances=1` with CPU always allocated.
+
+---
+
 ## Near term — v1.1
 
 Code-review carry-overs from the v1.0 ship and the highest-value polish items.
@@ -144,6 +172,18 @@ explicitly opt-in; no v1 user is on the hook for them.
 - **Multi-database fan-out from one dispatcher process.** Currently one
   dispatcher binds to one database; this is a deliberate simplicity choice.
   Multi-DB needs a strong motivating use case before it's worth the complexity.
+- **Exact commit-order safety (v2 candidate).** v1.0.1 closes the commit-order
+  gap with a time-bounded lookback sweep: an event is scheduled if its
+  publishing transaction commits within `schedule_lookback_secs` (minus the gap between sweeps). An exact
+  guarantee would stamp each event with its writer's transaction id (an `xid8`
+  column defaulting to `pg_current_xact_id()`), keep the cursor on `(xid, id)`,
+  and only schedule events whose transaction id is below the snapshot horizon
+  (`pg_snapshot_xmin(pg_current_snapshot())`), i.e. only once every earlier
+  transaction has finished. No event could then be missed however long its
+  transaction runs. The trade-off: the horizon is held back by *any* long-running
+  or idle-in-transaction write in the database, so one stuck transaction stalls
+  delivery of every newer event until it ends. It also needs a schema change
+  (new column and index), hence v2.
 - **Schema v2 migration tooling.** The "tag changes that need v2" list is
   empty today. When it's not, the migration path itself becomes a feature.
 

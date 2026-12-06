@@ -136,6 +136,7 @@ Scrape endpoint: `http://dispatcher:9091/metrics` (no auth)
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
 | `outbox_events_total` | Counter | `kind` | Events observed by the scheduler |
+| `outbox_missed_events_total` | Counter | — | Events the lookback sweep scheduled after the cursor had already passed them (their publishing transaction committed out of id order) — see [Commit-order safety](#commit-order-safety) |
 | `outbox_deliveries_total` | Counter | `callback`, `mode`, `result` | All delivery outcomes (`result` ∈ `ok`/`transient`/`timeout`/`invalid`/`external_reset`) |
 | `outbox_dispatch_duration_seconds` | Histogram | `callback`, `mode` | HTTP round-trip duration |
 | `outbox_lag_seconds` | Gauge | — | Age of the oldest pending delivery |
@@ -151,7 +152,7 @@ Scrape endpoint: `http://dispatcher:9091/metrics` (no auth)
 | `outbox_retention_deletions_total` | Counter | `reason` | Rows deleted by the retention worker (`reason` ∈ `processed`/`dead_letter`) |
 | `outbox_retention_cycle_duration_seconds` | Histogram | — | Retention worker cycle duration |
 | `outbox_retention_oldest_event_age_seconds` | Gauge | — | Age of oldest terminal event still on disk (NaN when none) |
-| `outbox_corrupted_rows_total` | Counter | `stage` | Poison-pill rows skipped (`stage` ∈ `schedule`/`dispatch`/`sweep`/`retention`) |
+| `outbox_corrupted_rows_total` | Counter | `stage` | Poison-pill rows dead-lettered and failed background passes (`stage` ∈ `schedule`/`dispatch`/`sweep`/`retention`/`lookback`) |
 | `outbox_cycle_duration_seconds` | Histogram | — | Scheduler loop duration (use `_count` as a liveness counter) |
 | `outbox_listener_connection_status` | Gauge | — | LISTEN connection up (1) or down (0) |
 
@@ -207,6 +208,8 @@ To trigger an immediate backfill from a specific timestamp:
 outbox-dispatcher rescan --since 2026-04-01T00:00:00Z
 ```
 
+Events that committed out of id order *recently* are rescheduled automatically by the lookback sweep (see [Commit-order safety](#commit-order-safety)); `rescan` is for anything older than `schedule_lookback_secs`.
+
 ### Stuck external-mode delivery
 
 If a receiver never wrote `processed_at` and the delivery is not auto-redelivered (no `external_completion_timeout_seconds` was set):
@@ -225,7 +228,7 @@ curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" \
 
 The dispatcher logs at `error` and increments `outbox_corrupted_rows_total{stage="schedule"}` when it encounters a row whose `callbacks` JSONB is structurally malformed (not a non-empty array, or contains an element that cannot be deserialized).
 
-The row is skipped; the cursor advances. To inspect it:
+The row is skipped; the cursor advances. Such a row never gets delivery rows, so while it is still inside the lookback window the sweep (see [Commit-order safety](#commit-order-safety)) re-examines it and logs it again on each run until it ages out. To inspect it:
 
 ```bash
 curl -H "Authorization: Bearer $ADMIN_TOKEN" \
@@ -233,6 +236,42 @@ curl -H "Authorization: Bearer $ADMIN_TOKEN" \
 ```
 
 Removal of the corrupted row is an operator decision — the dispatcher never deletes events.
+
+## Commit-order safety
+
+`outbox_events.id` is allocated at INSERT, but a row only becomes visible at COMMIT, so publishers can commit out of id order. Transaction A inserts id 99 and stays open; transaction B inserts id 100 and commits; the scheduler schedules 100 and moves its cursor to 100; then A commits. A cursor-only scheduler would never see event 99.
+
+The scheduler therefore also runs a **lookback sweep**. It schedules events with `id <=` the cursor that were created within the last `schedule_lookback_secs` (compared on database time) and still have no `outbox_deliveries` rows, through the same path as new events. It runs once at startup, right after the cursor is recovered (covering transactions that were in flight across a restart or deploy), and then every `schedule_lookback_interval_secs`. Scheduling is idempotent, so overlapping sweeps on several replicas are harmless.
+
+**Guarantee.** An event is scheduled if its publishing transaction commits within `schedule_lookback_secs` minus the longest gap between two consecutive sweeps of the event's `created_at`, as long as each sweep's backlog stays under `4 × schedule_batch_size` events. `created_at` is the transaction start (the column's `DEFAULT now()`), so the window bounds the whole publishing transaction, not just the INSERT; publishers must leave `created_at` at its default. The sweep is checked only when the scheduler loop wakes (NOTIFY or the poll timer) and runs inline before the dispatch step of the same cycle, which waits for every in-flight webhook. Consecutive sweeps can therefore be up to `schedule_lookback_interval_secs + poll_interval_secs` plus one dispatch cycle apart (bounded by `ceil(batch_size / dispatch_concurrency) × 300`, the per-callback `timeout_seconds` ceiling), and a cycle whose scheduling step fails skips the sweep. Size `schedule_lookback_secs` with that margin.
+
+Outside the window the event is not scheduled automatically: a publishing transaction that stays open longer than the lookback, or no dispatcher running between the commit and the end of the window. Nothing is lost. Retention never deletes an event that has no delivery rows, so it stays in `outbox_events` until you recover it with a rescan from a timestamp before its `created_at`:
+
+```bash
+outbox-dispatcher rescan --since 2026-04-01T00:00:00Z
+```
+
+### Configuration
+
+```toml
+[dispatch]
+# schedule_lookback_secs = 2470        # lookback window; unset = max(600, 2 x worst-case sweep gap) = 2470 with the default settings; 0 disables the sweep (max 604800 = 7 days)
+schedule_lookback_interval_secs = 30   # how often the sweep runs; must be >= 5; schedule_lookback_secs must exceed interval + poll_interval_secs + the dispatch cycle
+```
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `dispatch.schedule_lookback_secs` | `600` (or twice the worst-case sweep gap if larger) | How far back, by `created_at`, the sweep looks. `0` disables the sweep, startup run included. |
+| `dispatch.schedule_lookback_interval_secs` | `30` | How often the sweep runs while enabled. Must be >= 5, and `schedule_lookback_interval_secs + poll_interval_secs + ceil(batch_size / dispatch_concurrency) × 300` (the per-callback `timeout_seconds` ceiling) must be < `schedule_lookback_secs`. |
+
+Both can be overridden with `APP__DISPATCH__SCHEDULE_LOOKBACK_SECS` / `APP__DISPATCH__SCHEDULE_LOOKBACK_INTERVAL_SECS` and take effect after a restart. Set the window above your longest publishing transaction.
+
+### Cost and monitoring
+
+- Each sweep reads the events created inside the lookback window and checks each for delivery rows, so its cost grows with the number of events in the window (events per second × `schedule_lookback_secs`), per replica, once per interval, and once per poll interval while a capped sweep's backlog drains. It is served by the `idx_outbox_events_created_at` index (migration `0002`). If publishers write thousands of events per second, use a shorter window and a longer interval.
+- A sweep schedules at most four batches of `schedule_batch_size` events, so the scheduler heartbeat behind `/ready` is not starved; a larger backlog drains over successive sweeps (a capped sweep is logged at `warn`, and the next one runs after `poll_interval_secs` instead of `schedule_lookback_interval_secs`).
+- `outbox_missed_events_total` counts, per replica, the events that replica's sweep scheduled, and each one is logged at `info` with its `event_id` and `id`. When the sweeps of several replicas overlap, the same event can be counted (and logged) once per replica, so compare rates rather than absolute counts. A few are expected under concurrent publishers; a sustained rate points at long-running or idle-in-transaction publishers.
+- A failed sweep is logged at `error` (`error during lookback sweep`) and counted in `outbox_corrupted_rows_total{stage="lookback"}`; the scheduler keeps running and retries on the next interval (after `poll_interval_secs`, backing off up to the interval on repeated failures, while a capped sweep's backlog is still draining).
 
 ## Retention
 
@@ -248,6 +287,8 @@ batch_limit = 1000               # max rows per cycle
 ```
 
 The worker deletes `outbox_events` rows whose deliveries are all in a terminal state (all `processed_at != NULL`, or all `dead_letter = TRUE`) older than the configured retention window. ON DELETE CASCADE removes the corresponding `outbox_deliveries` rows.
+
+An event must have at least one delivery row to be eligible: an event that was never scheduled is never deleted, so a missed event cannot be silently discarded (see [Commit-order safety](#commit-order-safety)).
 
 Monitor via `outbox_retention_deletions_total{reason}` and `outbox_retention_oldest_event_age_seconds`.
 

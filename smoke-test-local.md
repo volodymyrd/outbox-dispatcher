@@ -91,10 +91,11 @@ ORDER BY version;
 Expected:
 
 ```
- version |   description   | success
----------+-----------------+---------
-       1 | initial schema  | t
-(1 row)
+ version |       description       | success
+---------+-------------------------+---------
+       1 | initial schema          | t
+       2 | events created at index | t
+(2 rows)
 ```
 
 ```sql

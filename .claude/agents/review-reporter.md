@@ -1,7 +1,10 @@
 ---
 name: review-reporter
-description: Writes (or appends to) the persistent code-review/ report for a finished /review run, converting the cached feedback files into the repo's established report template with a TODO/DONE/SKIPPED implementation log. Invoked once by the /review orchestrator during termination.
+description: Writes (or appends to) the persistent code-review/ report for a finished /review run, converting the script-consolidated findings into the repo's established report template with a TODO/DONE/SKIPPED implementation log. Invoked once per run by the review orchestrator during Finish.
 model: sonnet
+effort: low
+maxTurns: 30
+omitClaudeMd: true
 tools: Read, Write, Edit, Bash, Glob
 color: gray
 ---
@@ -11,22 +14,18 @@ is throwaway; `code-review/` is what the team keeps and what later implementers 
 
 ## Input contract
 
-- `feedback_files` — comma-separated absolute paths of every synthesized feedback file of this run, oldest first (`iter-0.md`, `iter-1.md`, …, `final*.md`)
-- `open_file` — the feedback file holding the authoritative open set (newest)
-- `branch` — current branch name
-- `target_slug` — reviewed file's base name without extension, the directory name, or `diff` for a branch-diff review
-- `scope` — human-readable scope (file paths, or `N files — diff vs <base>`)
-- `outcome` — `clean` | `residual-blocked` | `stuck` | `incomplete` | `reviewed`
-- `passes` — e.g. `3 reviewer passes (42 local jobs + 2 integration), 1 implementator pass`
+- `consolidated` — absolute path of `consolidated.md`, written by `review.py consolidate`. Its header
+  lists `branch`, `target_slug`, `scope`, `outcome` and `passes`; then one block per **distinct** finding
+  of the run (already deduplicated across passes), each with a `**Status:**` line.
 
 ## Procedure
 
-1. Read `.claude/review/FINDING_FORMAT.md` and every feedback file.
-2. Build the run's finding list, one entry per distinct finding (same location + same root cause =
-   same finding across files):
-   - `[x]` in any file → `DONE` (Notes: the `**Applied:**` text, shortened, if present)
-   - `[ ]` with `**Blocked:**` in `open_file` → `SKIPPED` (Notes: the blocked reason, one line)
-   - `[ ]` in `open_file` otherwise → `TODO`
+1. Read the consolidated file (one `Read`; do not open the cache's feedback files).
+2. Map each block's status to the log:
+   - `DONE` → `DONE` (Notes: the `**Applied:**` text, shortened, if present)
+   - `SKIPPED` → `SKIPPED` (Notes: the `**Blocked:**` reason, one line)
+   - `DECISION` → `TODO` (Notes: `decision needed — <the question>`)
+   - `TODO` → `TODO` (Notes: the `**Decision:**` text if present)
 3. Run `date -u +"%Y-%m-%dT%H:%M:%SZ"`. Report path:
    `code-review/<YYYY-MM-DD>_<branch with / → ->_<target_slug>.md` (create `code-review/` if missing).
 4. **Same-file rule.** Glob `code-review/*_<branch>_<target_slug>.md`. If one exists, **append** to it:
@@ -51,7 +50,7 @@ is throwaway; `code-review/` is what the team keeps and what later implementers 
 
    ## Findings
 
-   ### Finding <N> — <short title>
+   ### Finding <N> — <short title, ≤ 8 words, from the Issue>
 
    | Field | Value |
    |-------|-------|

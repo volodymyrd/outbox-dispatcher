@@ -2,12 +2,12 @@
 
 Every agent in the `/review` loop reads and writes this format: the LOCAL domain reviewers, the
 INTEGRATION reviewer, `@synthesis-reviewer`, `@code-implementator` and `@review-reporter`. Downstream
-steps parse it with `awk`/`grep`, so do not improvise headings or field names.
+steps parse it with `.claude/review/review.py`, so do not improvise headings or field names.
 
 ## 1. Per-job report file (LOCAL and INTEGRATION reviewers)
 
-One file per LOCAL job (one file × one domain) and one per INTEGRATION pass. Write it in a **single**
-`Write` call, marker included:
+One file per LOCAL job (one file × one domain, or one file × several domains for a `light` job) and one
+per INTEGRATION pass. Write it in a **single** `Write` call, marker included:
 
     # <domain> — <target>
     <!-- DOMAIN=<domain> TARGET=<target> COUNT=<N> -->
@@ -28,7 +28,7 @@ unfinished and is re-run on `--continue`.
     ### [ ] F<N> · <Severity> · <Category>
     **Location:** `crates/core/src/repo.rs:142`
     **Endpoints:** `crates/core/src/repo.rs:142` ↔ `crates/core/src/dispatch.rs:365`
-    **Domain:** rust | security | db | coverage | integration
+    **Domain:** rust | security | db | coverage | integration   (a `light` job names the real domain)
     **Issue:** What is wrong and the concrete consequence — input/state → wrong outcome. One or two sentences.
     **Context:**
     ```rust
@@ -56,10 +56,19 @@ Fields added later, never by reviewers:
 
 - `**Also at:**` `<location>` (<domain>) — added by synthesis when it merges duplicates.
 - `**Carried:**` `<feedback file>` — added by synthesis when it carries an open finding forward.
+- `**Chain:**` `<feedback file> F<n> · round <k>` — added by synthesis when the finding is about an
+  earlier fix (`F<n>` in `fixed_index`). `k` = that fix's own round + 1 (1 when it had no Chain).
 - `**Applied:**` — added by the implementator when what it did differs from `**Fix:**`.
-- `**Blocked:**` — added by the implementator when it could not fix the finding.
+- `**Failure cases:**` — added by the implementator before a migration/lock/startup/concurrency fix:
+  timeout · killed mid-step · previous version running · two replicas · re-run after partial failure.
+- `**Decision needed:**` `<question> · A) <option> (recommended) · B) <option>[ · C) <option>]` — added by
+  the implementator instead of a fix that adds behaviour, or for a round ≥ 2 chain. One line, ` · `-separated.
+- `**Decision:**` `<answer> (owner, <date>)` — added by `/review` from the owner's answer; it overrides `**Fix:**`.
+- `**Blocked:**` — added by the implementator when an external blocker stops the fix (publisher repo,
+  unreachable DB, contradiction with no decision).
 
-`[ ]` = open, `[x]` = fixed. **Only the implementator flips checkboxes.**
+`[ ]` = open, `[x]` = fixed. **Only the implementator flips checkboxes.** An open finding with
+`**Blocked:**` or an unanswered `**Decision needed:**` waits for the owner; the loop does not retry it.
 
 ## 3. Severity
 
@@ -77,12 +86,12 @@ concrete failure scenario, it is not above Medium.
 
 `Security` · `Correctness` · `Concurrency` · `Performance` · `Idiom` · `Migration` · `Testing` · `Config` · `Integration`
 
-## 5. Synthesized feedback file (`iter-<N>.md`, `final.md`, `final-<K>.md`)
+## 5. Synthesized feedback file (`iter-<N>.md`, `sweep.md`)
 
     # Code Review — <pass>
 
     **Target:** <target as typed, or "diff vs <base>">
-    **Scope:** <N> files · mode <full | diff | regression>
+    **Scope:** <N> files · mode <full | diff | regression | sweep>
     **Date:** <YYYY-MM-DD>
 
     ## Summary
@@ -100,9 +109,6 @@ concrete failure scenario, it is not above Medium.
 
 ## 6. Counting
 
-Always count open findings with:
-
-    awk '/^### \[ \]/{n++} END{print n+0}' <file>
-
-Never `grep -c … || echo 0` — on a zero-match file `grep -c` prints `0` **and** exits 1, so the
-fallback fires and two lines come out, exactly in the "clean" case that decides whether to commit.
+Count with `python3 .claude/review/review.py count <file>` (open, fixable, blocked, decisions by severity).
+For a quick shell check: `awk '/^### \[ \]/{n++} END{print n+0}' <file>` — never `grep -c … || echo 0`,
+which prints two lines on a zero-match file, exactly in the "clean" case that decides whether to commit.

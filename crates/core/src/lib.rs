@@ -27,7 +27,7 @@ pub use retention::{RetentionReport, run_retention_worker};
 pub use retry::compute_next_available_at;
 pub use scheduler::{
     LastCycleAt, ListenerStatus, run_scheduler, run_scheduler_with_cycle_tracker,
-    schedule_new_deliveries,
+    schedule_missed_events, schedule_new_deliveries,
 };
 pub use schema::{
     CallbackError, CallbackStats, CallbackTarget, CompletionMode, DeadLetterRow, DeliveryRow,

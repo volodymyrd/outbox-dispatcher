@@ -132,11 +132,25 @@ Recommendations:
 
 ## Cloud Run
 
-outbox-dispatcher is Cloud Run free-tier compatible. Key settings for Cloud Run:
+`outbox-dispatcher` is a long-running worker, not a request-driven service. The `LISTEN` loop, the poll timer, delivery dispatch and the sweeps all run in the background, outside any HTTP request. Cloud Run can host it only as an always-on instance:
+
+- **`--min-instances=1`.** An instance that Cloud Run has scaled to zero does nothing: nothing is listening for new events and nothing is dispatching or retrying deliveries.
+- **CPU always allocated (`--no-cpu-throttling`, instance-based billing).** With the default request-based billing, CPU is throttled whenever the instance is not serving a request, which stalls the `LISTEN` loop, the poll timer and in-flight dispatch.
+
+```bash
+gcloud run deploy outbox-dispatcher \
+  --image <your-image> \
+  --min-instances=1 \
+  --no-cpu-throttling
+```
+
+An always-running instance with always-allocated CPU is billed continuously, so this deployment does not fit Cloud Run's free tier.
+
+Key settings for the config file:
 
 ```toml
 [database]
-max_connections = 5        # Cloud Run scales to zero; keep the pool small
+max_connections = 5        # keep the pool small: every instance holds its own connections
 acquire_timeout_secs = 5
 
 [dispatch]
@@ -222,3 +236,29 @@ spec:
 2. The dispatcher validates that the database schema version is not newer than the binary. If it is, startup is refused — upgrade the binary first.
 3. Deploy the new binary/image. Migrations run automatically on startup.
 4. For zero-downtime: run old and new replicas concurrently during rollout. The schema is forward-compatible within a major version.
+
+### Upgrading to 1.0.1
+
+1.0.1 fixes a scheduling gap: an event whose publishing transaction committed after a higher-id event could be skipped by the scheduler's cursor and never delivered (see [Commit-order safety](operations.md#commit-order-safety)). It adds migration `0002`, an index on `outbox_events (created_at)` used by the new lookback sweep. The two new `[dispatch]` keys have defaults: an unset `schedule_lookback_secs` is 600, or twice the worst-case gap between sweeps (`schedule_lookback_interval_secs + poll_interval_secs + ceil(batch_size / dispatch_concurrency) × 300`, the per-callback `timeout_seconds` ceiling) when that is larger, so an existing config keeps validating. An explicit `schedule_lookback_secs` must exceed that gap or 1.0.1 (including `migrate`) refuses to start.
+
+1. **Run `migrate` before deploying 1.0.1.** The index is built with `CREATE INDEX CONCURRENTLY`, so publishers are not blocked, but on a large `outbox_events` table the build takes a while (and it waits for transactions that were already open when it started, so a long-running publishing transaction delays it); it is best kept out of replica startup. Do not let 1.0.0 replicas (re)start while it runs (pause rollouts, scale-ups and voluntary evictions): a starting 1.0.0 replica blocks on the migration lock the build holds, and Postgres breaks that deadlock by aborting one side, possibly the index build (step 2). `migrate` waits (logging "another instance is running migrations; waiting for the migration lock") while any process holds the migration lock. A 1.0.0 replica keeps that lock on a pooled connection for up to 30 minutes after it starts, so run `migrate` once every 1.0.0 replica has been up for more than 30 minutes, or expect it to wait that long. Run the 1.0.1 binary's `migrate` subcommand against the database (it validates the full configuration first, so give it the same environment as the long-running process):
+
+   ```bash
+   DATABASE_URL=postgres://... outbox-dispatcher migrate
+   ```
+
+2. **If the concurrent index build fails** (deadlock, or the process killed mid-build), Postgres leaves an `INVALID` index behind, and a later run would skip it (`CREATE INDEX CONCURRENTLY IF NOT EXISTS`) and record the migration as applied. After migrations, while still holding the migration lock, the dispatcher (and `migrate`) checks `idx_outbox_events_created_at` and, if it is `INVALID` or missing, drops and rebuilds it automatically. The runner disables `statement_timeout` and `lock_timeout` for its migration session, so a role-level timeout does not cancel the build. On a large table, run `migrate` again (with rollouts still paused) rather than leaving the repair to replica startup: a replica rebuilds before it serves `/health`, so a liveness probe can kill it mid-build and leave the index `INVALID` again. If the rebuild itself fails, startup stops with an error. If another session is building an index in the database at that moment (including a by-hand build of this one), startup and `migrate` skip the rebuild with a warning and still succeed, so check `pg_index.indisvalid` afterwards and re-run `migrate` once that build has finished. To build it by hand, first stop every dispatcher that runs migrations, or run them with `--skip-migrations`, so that no replica drops the index between your two statements. Build the index in a session with no `statement_timeout` or `lock_timeout` (`SET statement_timeout = 0; SET lock_timeout = 0`), as two separate statements, and restart:
+
+   ```sql
+   DROP INDEX CONCURRENTLY IF EXISTS idx_outbox_events_created_at;
+   CREATE INDEX CONCURRENTLY idx_outbox_events_created_at ON outbox_events (created_at);
+   ```
+
+3. Roll out the 1.0.1 image or binary as usual. Replicas that are already running 1.0.0 keep working against the migrated schema, but a 1.0.0 replica that restarts afterwards refuses to start: the migration runner fails with "migration 2 was previously applied but is missing in the resolved migrations" (or, with `--skip-migrations`, the downgrade guard described above). To go back to 1.0.0 after migrating, remove the index and the migration record first, as two separate statements (`DROP INDEX CONCURRENTLY` cannot run inside a transaction block):
+
+   ```sql
+   DROP INDEX CONCURRENTLY idx_outbox_events_created_at;
+   DELETE FROM _sqlx_migrations WHERE version = 2;
+   ```
+
+To opt out of the sweep, set `dispatch.schedule_lookback_secs = 0`; the migration and index are still applied.

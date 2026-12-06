@@ -21,8 +21,47 @@ pub trait Repo: Send + Sync {
     /// Returns events with `id > after_id`, ordered by id, up to `limit`.
     async fn fetch_new_events(&self, after_id: i64, limit: i64) -> Result<Vec<RawEvent>>;
 
+    /// Returns events the cursor has already passed but that were never scheduled: no
+    /// delivery rows, `after_id < id <= max_id`, and `created_at` within `lookback` of the
+    /// database's `now()`. Ordered by id (keyset pagination via `after_id`), up to `limit`.
+    ///
+    /// Such an event's publishing transaction committed after a transaction holding a
+    /// higher id, so the high-water cursor skipped it. Every scheduling path writes at least
+    /// one delivery row, so "no delivery rows" means "never scheduled" and scheduling the
+    /// event again is idempotent.
+    async fn fetch_unscheduled_events(
+        &self,
+        after_id: i64,
+        max_id: i64,
+        lookback: Duration,
+        limit: i64,
+    ) -> Result<Vec<RawEvent>>;
+
     /// Inserts one delivery row per callback target; idempotent via UNIQUE constraint.
     async fn ensure_deliveries(&self, event_id: Uuid, callbacks: &[CallbackTarget]) -> Result<()>;
+
+    /// Writes all delivery rows for one event: real deliveries for `valid` callbacks and
+    /// dead-lettered rows for `invalid` ones (`(callback_name, reason)`). Idempotent; no-ops
+    /// when both are empty.
+    ///
+    /// Implementations backed by a transactional store must write both sets atomically: the
+    /// lookback sweep treats "has any delivery row" as "fully scheduled", so a partial write
+    /// is never repaired. `PgRepo` overrides this with a single transaction. The default is
+    /// **not** atomic (two independent calls) and exists only for test doubles.
+    async fn schedule_event_deliveries(
+        &self,
+        event_id: Uuid,
+        valid: &[CallbackTarget],
+        invalid: &[(String, String)],
+    ) -> Result<()> {
+        if !valid.is_empty() {
+            self.ensure_deliveries(event_id, valid).await?;
+        }
+        if !invalid.is_empty() {
+            self.create_invalid_deliveries(event_id, invalid).await?;
+        }
+        Ok(())
+    }
 
     /// Inserts a dead-lettered delivery row for a structurally invalid callback.
     async fn create_invalid_delivery(
@@ -88,7 +127,12 @@ pub trait Repo: Send + Sync {
 
     // ── Startup ────────────────────────────────────────────────────────────
 
-    /// Returns the highest `outbox_events.id` that has a delivery row, or 0.
+    /// Returns the scheduler's high-water event id: the highest `outbox_events.id` among the
+    /// most recent delivery rows, or 0 when there are none.
+    ///
+    /// The lookback sweep inserts delivery rows for older events, so the single newest
+    /// delivery row is not a reliable high-water mark; the maximum over a window of recent
+    /// rows is.
     async fn recover_cursor(&self) -> Result<i64>;
 
     // ── Admin ──────────────────────────────────────────────────────────────
@@ -139,9 +183,11 @@ pub trait Repo: Send + Sync {
     // ── Retention ──────────────────────────────────────────────────────────
 
     /// Deletes up to `batch_limit` fully-terminal events whose age exceeds the
-    /// relevant retention window. Returns per-reason deletion counts
-    /// (`RetentionDeleted.processed` + `RetentionDeleted.dead_letter`; deliveries
-    /// are removed via `ON DELETE CASCADE`).
+    /// relevant retention window. An event is terminal only if it has at least one
+    /// delivery row and every delivery row is processed or dead-lettered; an event
+    /// with no delivery rows was never scheduled and is never deleted. Returns
+    /// per-reason deletion counts (`RetentionDeleted.processed` +
+    /// `RetentionDeleted.dead_letter`; deliveries are removed via `ON DELETE CASCADE`).
     ///
     /// `dead_letter_cutoff` = now() − dead_letter_retention_days  
     /// `processed_cutoff`   = now() − processed_retention_days
@@ -153,8 +199,8 @@ pub trait Repo: Send + Sync {
     ) -> Result<RetentionDeleted>;
 
     /// Returns the age in seconds of the oldest retention-eligible event still
-    /// present (i.e. all deliveries terminal, older than the shortest retention
-    /// window). Returns `None` when no eligible events exist or retention is off.
+    /// present (i.e. at least one delivery row, all deliveries terminal, past its
+    /// retention cutoff). Returns `None` when no eligible events exist or retention is off.
     async fn oldest_terminal_event_age_seconds(
         &self,
         dead_letter_cutoff: DateTime<Utc>,
@@ -228,31 +274,90 @@ impl Repo for PgRepo {
         Ok(rows)
     }
 
-    async fn ensure_deliveries(&self, event_id: Uuid, callbacks: &[CallbackTarget]) -> Result<()> {
-        if callbacks.is_empty() {
-            return Ok(());
-        }
-        // Single batched INSERT via UNNEST: one round-trip regardless of fan-out.
-        let names: Vec<String> = callbacks.iter().map(|cb| cb.name.clone()).collect();
-        let modes: Vec<String> = callbacks
-            .iter()
-            .map(|cb| cb.mode.as_str().to_string())
-            .collect();
-        sqlx::query!(
+    async fn fetch_unscheduled_events(
+        &self,
+        after_id: i64,
+        max_id: i64,
+        lookback: Duration,
+        limit: i64,
+    ) -> Result<Vec<RawEvent>> {
+        // The lookback bound is evaluated on database time (`now()`), so it is immune to
+        // clock skew between replicas; `idx_outbox_events_created_at` serves it.
+        let rows = sqlx::query_as!(
+            RawEvent,
             r#"
-            INSERT INTO outbox_deliveries
-                (event_id, callback_name, completion_mode, available_at)
-            SELECT $1, name, mode, now()
-            FROM UNNEST($2::text[], $3::text[]) AS t(name, mode)
-            ON CONFLICT (event_id, callback_name) DO NOTHING
+            WITH recent AS MATERIALIZED (
+                SELECT w.id, w.event_id
+                FROM outbox_events w
+                WHERE w.created_at >= now() - make_interval(secs => $3)
+                  -- `+ 0` keeps the keyset bounds out of the primary-key index, so even a
+                  -- generic plan scans idx_outbox_events_created_at (a PK range scan with
+                  -- $1 = 0 walks the whole table).
+                  AND w.id + 0 > $1
+                  AND w.id + 0 <= $2
+            )
+            SELECT
+                e.id,
+                e.event_id,
+                e.kind,
+                e.aggregate_type,
+                e.aggregate_id,
+                e.payload,
+                e.metadata,
+                e.callbacks,
+                e.actor_id,
+                e.correlation_id,
+                e.causation_id,
+                e.created_at,
+                octet_length(e.payload::text)::bigint AS "payload_size_bytes!"
+            FROM recent r
+            JOIN outbox_events e ON e.id = r.id
+            WHERE r.id > $1
+              AND r.id <= $2
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM outbox_deliveries d
+                  WHERE d.event_id = r.event_id
+              )
+            ORDER BY r.id
+            LIMIT $4
             "#,
-            event_id,
-            &names as &[String],
-            &modes as &[String],
+            after_id,
+            max_id,
+            lookback.as_secs_f64(),
+            limit,
         )
-        .execute(&self.pool)
+        .fetch_all(&self.pool)
         .await?;
-        Ok(())
+
+        Ok(rows)
+    }
+
+    async fn ensure_deliveries(&self, event_id: Uuid, callbacks: &[CallbackTarget]) -> Result<()> {
+        insert_deliveries(&self.pool, event_id, callbacks).await
+    }
+
+    async fn schedule_event_deliveries(
+        &self,
+        event_id: Uuid,
+        valid: &[CallbackTarget],
+        invalid: &[(String, String)],
+    ) -> Result<()> {
+        // A single INSERT is already atomic; only an event with both valid and invalid
+        // callbacks needs an explicit transaction to keep its delivery rows all-or-nothing.
+        match (valid.is_empty(), invalid.is_empty()) {
+            (true, true) => Ok(()),
+            (false, true) => insert_deliveries(&self.pool, event_id, valid).await,
+            (true, false) => insert_invalid_deliveries(&self.pool, event_id, invalid).await,
+            (false, false) => {
+                let mut tx = self.pool.begin().await?;
+                // Valid rows first: on a name collision the real delivery wins over the dead-letter row.
+                insert_deliveries(&mut *tx, event_id, valid).await?;
+                insert_invalid_deliveries(&mut *tx, event_id, invalid).await?;
+                tx.commit().await?;
+                Ok(())
+            }
+        }
     }
 
     async fn create_invalid_delivery(
@@ -283,29 +388,7 @@ impl Repo for PgRepo {
         event_id: Uuid,
         entries: &[(String, String)],
     ) -> Result<()> {
-        if entries.is_empty() {
-            return Ok(());
-        }
-        let names: Vec<String> = entries.iter().map(|(n, _)| n.clone()).collect();
-        let reasons: Vec<String> = entries
-            .iter()
-            .map(|(_, r)| truncate_at_char_boundary(r, 4096).to_string())
-            .collect();
-        sqlx::query!(
-            r#"
-            INSERT INTO outbox_deliveries
-                (event_id, callback_name, completion_mode, dead_letter, last_error, available_at)
-            SELECT $1, name, 'managed', TRUE, reason, now()
-            FROM UNNEST($2::text[], $3::text[]) AS t(name, reason)
-            ON CONFLICT (event_id, callback_name) DO NOTHING
-            "#,
-            event_id,
-            &names as &[String],
-            &reasons as &[String],
-        )
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        insert_invalid_deliveries(&self.pool, event_id, entries).await
     }
 
     async fn fetch_due_deliveries(&self, batch_size: i64) -> Result<Vec<DueDelivery>> {
@@ -559,23 +642,24 @@ impl Repo for PgRepo {
     }
 
     async fn recover_cursor(&self) -> Result<i64> {
-        // Find the most recently inserted delivery row (O(1) via the BIGSERIAL PK),
-        // then join once to resolve its event's sequential id.
-        // This avoids scanning outbox_events in reverse when there is a large gap of
-        // events without delivery rows (e.g. after a downtime or publisher burst).
+        // Scan the newest 1000 delivery rows backwards via the BIGSERIAL PK and take the
+        // highest event id among them. A bounded window (not the single newest row) because
+        // the lookback sweep inserts delivery rows for *older* events, which would otherwise
+        // drag the cursor backwards on restart. Resolving ids through the events' unique
+        // `event_id` index keeps this O(window) and avoids scanning outbox_events in reverse
+        // across a large gap of events without delivery rows (downtime, publisher burst).
+        // The window is a literal, not a bind parameter, so a cached generic plan cannot
+        // degrade into a sequential scan of outbox_events.
         let cursor = sqlx::query_scalar!(
             r#"
-            SELECT COALESCE(
-                (SELECT e.id
-                 FROM outbox_events e
-                 WHERE e.event_id = (
-                     SELECT d.event_id
-                     FROM outbox_deliveries d
-                     ORDER BY d.id DESC
-                     LIMIT 1
-                 )),
-                0
-            ) AS "cursor!"
+            SELECT COALESCE(MAX(e.id), 0) AS "cursor!"
+            FROM outbox_events e
+            JOIN (
+                SELECT d.event_id
+                FROM outbox_deliveries d
+                ORDER BY d.id DESC
+                LIMIT 1000
+            ) recent ON recent.event_id = e.event_id
             "#,
         )
         .fetch_one(&self.pool)
@@ -914,10 +998,16 @@ impl Repo for PgRepo {
         // Delete up to `batch_limit` fully-terminal events past their retention window.
         // Foreign key `ON DELETE CASCADE` removes the delivery rows automatically.
         //
-        // An event is terminal when no delivery is still in-flight:
+        // An event is terminal when it has at least one delivery row and none is still
+        // in-flight:
         //   processed_at IS NOT NULL  OR  dead_letter = TRUE
         // (external rows awaiting completion are NOT terminal — dispatched_at IS NOT NULL
         //  AND processed_at IS NULL AND dead_letter = FALSE)
+        //
+        // The "at least one delivery row" guard matters: an event without any delivery row
+        // was never scheduled (e.g. committed behind the cursor, outside the lookback
+        // window), and the in-flight check is vacuously true for it. Without the guard
+        // retention would silently delete an event that was never delivered.
         //
         // The longer window (dead_letter) applies when any delivery is dead-lettered.
         // We return a `reason` column so callers can emit per-bucket metrics.
@@ -931,7 +1021,12 @@ impl Repo for PgRepo {
                              AND d.dead_letter = TRUE
                        ) THEN 'dead_letter' ELSE 'processed' END AS reason
                 FROM outbox_events e
-                WHERE NOT EXISTS (
+                WHERE EXISTS (
+                    SELECT 1
+                    FROM outbox_deliveries d
+                    WHERE d.event_id = e.event_id
+                )
+                AND NOT EXISTS (
                     SELECT 1
                     FROM outbox_deliveries d
                     WHERE d.event_id = e.event_id
@@ -984,7 +1079,12 @@ impl Repo for PgRepo {
             r#"
             SELECT EXTRACT(EPOCH FROM (now() - MIN(e.created_at)))::float8
             FROM outbox_events e
-            WHERE NOT EXISTS (
+            WHERE EXISTS (
+                SELECT 1
+                FROM outbox_deliveries d
+                WHERE d.event_id = e.event_id
+            )
+            AND NOT EXISTS (
                 SELECT 1
                 FROM outbox_deliveries d
                 WHERE d.event_id = e.event_id
@@ -1010,6 +1110,67 @@ impl Repo for PgRepo {
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
+
+async fn insert_deliveries<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    event_id: Uuid,
+    callbacks: &[CallbackTarget],
+) -> Result<()> {
+    if callbacks.is_empty() {
+        return Ok(());
+    }
+    // Single batched INSERT via UNNEST: one round-trip regardless of fan-out.
+    let names: Vec<String> = callbacks.iter().map(|cb| cb.name.clone()).collect();
+    let modes: Vec<String> = callbacks
+        .iter()
+        .map(|cb| cb.mode.as_str().to_string())
+        .collect();
+    sqlx::query!(
+        r#"
+            INSERT INTO outbox_deliveries
+                (event_id, callback_name, completion_mode, available_at)
+            SELECT $1, name, mode, now()
+            FROM UNNEST($2::text[], $3::text[]) AS t(name, mode)
+            ON CONFLICT (event_id, callback_name) DO NOTHING
+            "#,
+        event_id,
+        &names as &[String],
+        &modes as &[String],
+    )
+    .execute(executor)
+    .await?;
+    Ok(())
+}
+
+async fn insert_invalid_deliveries<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    event_id: Uuid,
+    entries: &[(String, String)],
+) -> Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let names: Vec<String> = entries.iter().map(|(n, _)| n.clone()).collect();
+    let reasons: Vec<String> = entries
+        .iter()
+        .map(|(_, r)| truncate_at_char_boundary(r, 4096).to_string())
+        .collect();
+    sqlx::query!(
+        r#"
+            INSERT INTO outbox_deliveries
+                (event_id, callback_name, completion_mode, dead_letter, last_error, available_at)
+            SELECT $1, name, 'managed', TRUE, reason, now()
+            FROM UNNEST($2::text[], $3::text[]) AS t(name, reason)
+            ON CONFLICT (event_id, callback_name) DO NOTHING
+            "#,
+        event_id,
+        &names as &[String],
+        &reasons as &[String],
+    )
+    .execute(executor)
+    .await?;
+    Ok(())
+}
 
 /// Returns the longest prefix of `s` whose byte length does not exceed `max_bytes`,
 /// always cutting on a UTF-8 character boundary to avoid a panic.

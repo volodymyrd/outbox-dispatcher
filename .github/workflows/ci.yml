@@ -79,6 +79,11 @@ jobs:
       - name: cargo test (integration)
         run: cargo test --workspace --test '*'
 
+      # Binary-target tests (crates/bin/src/main.rs) use testcontainers too and are
+      # selected by neither --lib nor --test '*'.
+      - name: cargo test (binary targets)
+        run: cargo test --workspace --bins
+
   # ── Release build ──────────────────────────────────────────────────────────
   # Skip when invoked via workflow_call from release.yml — the release workflow
   # builds its own per-platform binaries and uploading an artifact with the same

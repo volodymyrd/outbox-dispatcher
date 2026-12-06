@@ -148,9 +148,11 @@ async fn run() -> Result<()> {
             let dispatch_config = DispatchConfig::from(config.dispatch.clone());
             let repo = Arc::new(PgRepo::new(pool.clone(), dispatch_config.clone()));
 
-            // Find the cursor starting point: highest event id with created_at < since_ts.
+            // Start just below the lowest id created at or after `since`: ids are not ordered
+            // by created_at (transaction start), so MAX(id) of older rows can skip newer ones.
             let cursor: i64 = sqlx::query_scalar!(
-                r#"SELECT COALESCE(MAX(id), 0) AS "id!" FROM outbox_events WHERE created_at < $1"#,
+                r#"SELECT COALESCE(MIN(id) - 1, (SELECT MAX(id) FROM outbox_events), 0) AS "id!"
+                   FROM outbox_events WHERE created_at >= $1"#,
                 since_ts,
             )
             .fetch_one(&pool)
@@ -352,29 +354,144 @@ async fn run() -> Result<()> {
 const MIGRATION_ADVISORY_LOCK_ID: i64 = 3_865_756_458;
 
 async fn run_migrations(pool: &PgPool) -> Result<()> {
-    // Acquire a single connection and hold it for the entire migration.
-    // pg_advisory_lock is session-level: it releases automatically when the
-    // connection is returned to the pool (i.e. when `conn` drops).
+    // The advisory lock is session-level, so the session must end when we are done: a pooled
+    // connection would stay open (still holding the lock) after being returned to the pool.
     let mut conn = pool
         .acquire()
         .await
-        .context("acquiring connection for migration advisory lock")?;
+        .context("acquiring connection for migration advisory lock")?
+        .detach();
 
-    sqlx::query("SELECT pg_advisory_lock($1)")
-        .bind(MIGRATION_ADVISORY_LOCK_ID)
-        .execute(&mut *conn)
+    let result = run_migrations_locked(&mut conn).await;
+    if let Err(e) = sqlx::Connection::close(conn).await {
+        warn!(error = %e, "closing migration connection");
+    }
+    result?;
+
+    info!("database migrations applied successfully");
+    Ok(())
+}
+
+async fn run_migrations_locked(conn: &mut sqlx::PgConnection) -> Result<()> {
+    // Poll instead of blocking: a waiter parked inside `pg_advisory_lock` holds a snapshot
+    // that a concurrent CREATE INDEX CONCURRENTLY must wait for, which deadlocks the build.
+    let mut waiting_logged = false;
+    loop {
+        let locked = sqlx::query_scalar!(
+            r#"SELECT pg_try_advisory_lock($1) AS "locked!""#,
+            MIGRATION_ADVISORY_LOCK_ID,
+        )
+        .fetch_one(&mut *conn)
         .await
         .context("acquiring migration advisory lock")?;
+        if locked {
+            break;
+        }
+        if !waiting_logged {
+            info!("another instance is running migrations; waiting for the migration lock");
+            waiting_logged = true;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    // Index builds (0002 and the rebuild below) must not inherit a role-level
+    // statement_timeout or lock_timeout: CONCURRENTLY waits for older transactions via
+    // lock waits that lock_timeout cancels, leaving an INVALID index, while its
+    // ShareUpdateExclusiveLock never blocks writers. This session is detached and closed
+    // after migrations, so neither override leaks. A future migration with blocking DDL
+    // must set its own `SET LOCAL lock_timeout` inside its transaction.
+    sqlx::raw_sql("SET statement_timeout = 0")
+        .execute(&mut *conn)
+        .await
+        .context("disabling statement_timeout for migrations")?;
+    sqlx::raw_sql("SET lock_timeout = 0")
+        .execute(&mut *conn)
+        .await
+        .context("disabling lock_timeout for migrations")?;
 
     MIGRATOR
         .run(&mut *conn)
         .await
         .context("running database migrations")?;
 
-    // conn drops here, releasing the advisory lock.
-    info!("database migrations applied successfully");
+    rebuild_created_at_index_if_needed(&mut *conn).await?;
+
     Ok(())
 }
+
+/// Rebuilds `idx_outbox_events_created_at` when it is INVALID or missing.
+///
+/// An interrupted `CREATE INDEX CONCURRENTLY` (deadlock, pod killed mid-build) leaves an INVALID
+/// index that `IF NOT EXISTS` in 0002 skips on the next run, and a manual `DROP INDEX` leaves
+/// version 2 recorded, so neither state is repaired by re-running migrations. Only this index is
+/// checked: other invalid indexes (e.g. a `_ccnew` from REINDEX CONCURRENTLY) are operator
+/// maintenance state. Must run on the connection holding the migration advisory lock.
+async fn rebuild_created_at_index_if_needed(conn: &mut sqlx::PgConnection) -> Result<()> {
+    let needs_rebuild: bool = sqlx::query_scalar!(
+        r#"SELECT NOT EXISTS (
+               SELECT 1
+               FROM pg_index i
+               JOIN pg_class c ON c.oid = i.indexrelid
+               WHERE i.indrelid = 'outbox_events'::regclass
+                 AND c.relname = 'idx_outbox_events_created_at'
+                 AND i.indisvalid
+           ) AS "needs_rebuild!""#,
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .context("checking idx_outbox_events_created_at after migrations")?;
+    if !needs_rebuild {
+        return Ok(());
+    }
+
+    // An INVALID index may be a build still running in another session (e.g. an operator
+    // following INDEX_REBUILD_HINT); dropping it would wait for that build and then discard
+    // it. Without pg_read_all_stats, rows of other roles show relid = NULL, so any foreign
+    // index build in this database counts as a possible build of ours.
+    let build_in_progress: bool = sqlx::query_scalar!(
+        r#"SELECT EXISTS (
+               SELECT 1
+               FROM pg_stat_progress_create_index p
+               WHERE p.pid <> pg_backend_pid()
+                 AND p.datname = current_database()
+                 AND (p.relid = 'outbox_events'::regclass OR p.relid IS NULL)
+           ) AS "busy!""#,
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .context("checking for an in-progress build of idx_outbox_events_created_at")?;
+    if build_in_progress {
+        warn!(
+            "idx_outbox_events_created_at is INVALID or missing but an index build is in \
+             progress in another session; skipping the rebuild; re-run `outbox-dispatcher \
+             migrate` after that build finishes"
+        );
+        return Ok(());
+    }
+
+    warn!("idx_outbox_events_created_at is INVALID or missing; rebuilding");
+    // Simple protocol, one statement per call: CONCURRENTLY cannot run inside a transaction
+    // block or a multi-statement query.
+    sqlx::raw_sql("DROP INDEX CONCURRENTLY IF EXISTS idx_outbox_events_created_at")
+        .execute(&mut *conn)
+        .await
+        .context(INDEX_REBUILD_HINT)?;
+    sqlx::raw_sql(
+        "CREATE INDEX CONCURRENTLY idx_outbox_events_created_at ON outbox_events (created_at)",
+    )
+    .execute(&mut *conn)
+    .await
+    .context(INDEX_REBUILD_HINT)?;
+    info!("idx_outbox_events_created_at rebuilt");
+    Ok(())
+}
+
+const INDEX_REBUILD_HINT: &str = "rebuilding idx_outbox_events_created_at failed; stop every \
+    other dispatcher that runs migrations (or run them with --skip-migrations), then build it \
+    by hand and restart: in a session with no statement_timeout or lock_timeout (`SET statement_timeout = 0; SET lock_timeout = 0`), run \
+    `DROP INDEX CONCURRENTLY IF EXISTS idx_outbox_events_created_at;` and then, as a separate \
+    statement, `CREATE INDEX CONCURRENTLY idx_outbox_events_created_at ON outbox_events \
+    (created_at);`";
 
 /// Refuses to start if the database schema is ahead of this binary (downgrade guard).
 async fn validate_schema(pool: &PgPool) -> Result<()> {
@@ -673,4 +790,60 @@ async fn wait_for_shutdown_signal(shutdown: CancellationToken) {
         }
     }
     shutdown.cancel();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use testcontainers::ImageExt;
+    use testcontainers::runners::AsyncRunner;
+    use testcontainers_modules::postgres::Postgres;
+
+    async fn index_state(pool: &PgPool) -> Option<bool> {
+        sqlx::query_scalar(
+            "SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid \
+             WHERE c.relname = 'idx_outbox_events_created_at'",
+        )
+        .fetch_optional(pool)
+        .await
+        .expect("query index state")
+    }
+
+    #[tokio::test]
+    async fn startup_rebuilds_missing_and_invalid_created_at_index() {
+        let container = Postgres::default()
+            .with_tag("16-alpine")
+            .start()
+            .await
+            .expect("start postgres");
+        let host = container.get_host().await.expect("host");
+        let port = container.get_host_port_ipv4(5432).await.expect("port");
+        let pool = PgPool::connect(&format!(
+            "postgres://postgres:postgres@{host}:{port}/postgres"
+        ))
+        .await
+        .expect("connect");
+
+        run_migrations(&pool).await.expect("initial migrate");
+        assert_eq!(index_state(&pool).await, Some(true));
+
+        sqlx::raw_sql("DROP INDEX CONCURRENTLY idx_outbox_events_created_at")
+            .execute(&pool)
+            .await
+            .expect("drop index");
+        assert_eq!(index_state(&pool).await, None);
+        run_migrations(&pool).await.expect("migrate after drop");
+        assert_eq!(index_state(&pool).await, Some(true));
+
+        sqlx::raw_sql(
+            "UPDATE pg_index SET indisvalid = false \
+             WHERE indexrelid = 'idx_outbox_events_created_at'::regclass",
+        )
+        .execute(&pool)
+        .await
+        .expect("mark invalid");
+        assert_eq!(index_state(&pool).await, Some(false));
+        run_migrations(&pool).await.expect("migrate after invalid");
+        assert_eq!(index_state(&pool).await, Some(true));
+    }
 }
