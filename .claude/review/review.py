@@ -38,6 +38,8 @@ LIGHT_MAX = 20        # a diff with at most this many changed lines gets one com
 DIFF_CAP = 400        # diff lines copied into a packet before truncating
 CONTRACT_CAP = 30     # identifiers in the integration contract map
 CONTRACT_HITS = 6     # mentions listed per identifier
+WORDING_CAP = 10      # replaced phrases in the integration wording map
+WORDING_MIN = 12      # shortest backticked phrase (with a space) the wording map tracks
 LARGE_SCOPE = 60      # job count above which /review asks before starting
 
 EXCLUDE = re.compile(r"^(target/|\.sqlx/|\.claude/|\.idea/|code-review/)|\.stderr$|Cargo\.lock$|proptest-regressions")
@@ -385,7 +387,14 @@ def cmd_init(a) -> None:
         return
     env = load_env()
     n_impl = len(impl_entries())
-    env["MAX_ITERATIONS"] = str(n_impl + (a.iterations if a.iterations is not None else 1))
+    work = [e for e in ledger() if e.kind in ("review", "implement", "finish")]
+    stopped_early = not work or work[-1].kind != "finish" or work[-1].name == "rate-limited"
+    if a.iterations is not None:
+        env["MAX_ITERATIONS"] = str(n_impl + a.iterations)
+    elif stopped_early:   # killed, stalled or rate-limited before Finish: keep the run's fix budget
+        env["MAX_ITERATIONS"] = str(max(int(env.get("MAX_ITERATIONS", "1") or 1), n_impl + 1))
+    else:
+        env["MAX_ITERATIONS"] = str(n_impl + 1)
     if a.fix:
         env["REVIEW_ONLY"] = "false"
     save_env(env)
@@ -637,6 +646,56 @@ def contract_map(diffs: dict[str, FileDiff]) -> list[str]:
     return out
 
 
+WORDING = re.compile(r"`([^`\n]+)`")
+
+
+def wording_map(diffs: dict[str, FileDiff]) -> list[str]:
+    """Backticked phrases the diff removed or replaced that other lines still use: fixes not carried to every copy."""
+    # Compare each change block (`-` lines, then the `+` lines that replace them): a phrase counts when its
+    # own block drops it, even if another block adds a bare copy elsewhere (one fix adds `RUST_LOG=off` to
+    # `… migrations dump` while another writes the old form into a new message).
+    new_forms: dict[str, set[str]] = {}
+    for fd in diffs.values():
+        minus: set[str] = set()
+        plus: set[str] = set()
+        for line in fd.text.splitlines()[2:] + [" "]:
+            tag = line[:1] if line[:1] in ("+", "-") else " "
+            if tag == " " or (tag == "-" and plus):
+                for s in minus - plus:
+                    if " " in s and len(s) >= WORDING_MIN:
+                        new_forms.setdefault(s, set()).update(n for n in plus if s in n)
+                minus, plus = set(), set()
+            if tag != " ":
+                (plus if tag == "+" else minus).update(s.strip() for s in WORDING.findall(line[1:]))
+    gone = sorted(new_forms)
+    if not gone:
+        return ["_No multi-word backticked phrase was removed or replaced in the diff._"]
+    args = ["git", "grep", "-n", "-I", "--untracked", "-F"]
+    for s in gone:
+        args += ["-e", s]
+    args += ["--", ".", ":(exclude).claude", ":(exclude)code-review", ":(exclude).sqlx", ":(exclude)target"]
+    hits: dict[str, list[str]] = {s: [] for s in gone}
+    for line in run(*args).stdout.splitlines():
+        path, lineno, text = (line.split(":", 2) + ["", ""])[:3]
+        for s in gone:
+            if s in text and not any(n in text for n in new_forms[s]):
+                hits[s].append(f"{path}:{lineno}")
+    rows = sorted((not new_forms[s], s) for s in gone if hits[s])
+    if not rows:
+        return ["_No phrase the diff removed or replaced is still used elsewhere._"]
+    out = ["| Old phrase | Now reads | Still at (path:line) |", "|:--|:--|:--|"]
+    for _, s in rows[:WORDING_CAP]:
+        more = f" … +{len(hits[s]) - CONTRACT_HITS}" if len(hits[s]) > CONTRACT_HITS else ""
+        old, now = (f"`{s}`", ", ".join(f"`{n}`" for n in sorted(new_forms[s])[:2]) or "removed")
+        old, now = old.replace("|", r"\|"), now.replace("|", r"\|")
+        out.append(f"| {old} | {now} | {', '.join(hits[s][:CONTRACT_HITS])}{more} |")
+    if len(rows) > WORDING_CAP:
+        out.append(f"\n_{len(rows) - WORDING_CAP} more phrases omitted._")
+    out.append("\nEach row is wording the diff changed in one place while other lines still use the old form: "
+               "a stale copy, or a deliberate difference — confirm in the source.")
+    return out
+
+
 def write_integration_packet(pdir: Path, p: str, prm: dict[str, str]) -> Path:
     mode, base = prm["mode"], prm["base"]
     pre = None if prm["pre"] == "none" else int(prm["pre"])
@@ -661,6 +720,8 @@ def write_integration_packet(pdir: Path, p: str, prm: dict[str, str]) -> Path:
     lines += stat if diffs else ["_Full mode — no diff; each contract defined in scope is in play._"]
     lines += ["", "## Changed contracts (script-extracted)", ""]
     lines += contract_map(diffs) if diffs else ["_Full mode — not computed._"]
+    lines += ["", "## Changed wording (script-extracted)", ""]
+    lines += wording_map(diffs) if diffs else ["_Full mode — not computed._"]
     lines += ["", "## .sqlx working-tree status", ""]
     lines += [f"- `{line}`" for line in sqlx] or ["- clean"]
     lines.append("\n`??` or `A` entries are expected: the implementator stages new cache files and the commit gate "
