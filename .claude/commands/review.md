@@ -18,7 +18,7 @@ the cache's reports, packets or feedback files here — that is what keeps this 
 | Stage | Agent | Input | Output |
 |:--|:--|:--|:--|
 | LOCAL | `review-rust` / `-security` / `-db` / `-coverage` per (file × domain); `review-light` for a change of ≤ 20 lines | a packet: the file's diff (+ in fix passes, only that file's prior findings) | one report file + one line |
-| INTEGRATION | `review-integration`, once per pass | a packet: diff stat, changed-contract map with grep hits, `.sqlx` status, LOCAL reports | one report + one line |
+| INTEGRATION | `review-integration`, once per pass | a packet: diff stat, changed-contract map and changed-wording table with grep hits, `.sqlx` status, LOCAL reports | one report + one line |
 | SYNTHESIS | `synthesis-reviewer` (skipped by the script when nothing new was found) | reports + the script's location check | the pass's feedback file |
 | FIX | `code-implementator` (Opus when the pass has High/Critical or migration/concurrency findings) | feedback file | edits, `[x]` marks, decisions, scoped verify |
 | RECORD | `review-reporter`, once per run | the script's consolidated findings | `code-review/<date>_<branch>_<slug>.md` |
@@ -35,7 +35,7 @@ and a second follow-up on the same topic, come back to the user as decisions ins
 | Flag | Meaning | Default |
 |:--|:--|:--|
 | `--base <ref>` | diff base | `main` |
-| `--iterations N` | fix passes per run (with `--continue`: additional passes) | `3` |
+| `--iterations N` | fix passes per run (with `--continue`: additional passes; without it, a run that stopped before finishing keeps its budget and a finished run gets one more) | `3` |
 | `--review-only` | review, write the report, fix nothing | off |
 | `--continue` | resume the run in the cache | off |
 | `--max-files N` | abort above this many reviewable files | `40` |
@@ -71,6 +71,24 @@ Wait for the orchestrator's result line:
 Then stop the fallback (`ScheduleWakeup` with `stop: true`), `Read` `SUMMARY` and show it to the user
 verbatim — it is the final report. `OUTCOME=rate-limited` → also say when to resume
 (`R status`, `RESUME_AT.txt`) with `/review <original arguments> --continue`, and stop here.
+
+A message or hand-back from the orchestrator **without** `OUTCOME=` is not a stop: the orchestrator may
+still be running, waiting for its agents. Run `R status`, tell the user one line, and keep waiting.
+Never spawn a second orchestrator while the first may still be alive, because both would run the same
+fix pass. The fallback check above catches a real stall.
+
+**The orchestrator stops without a result line** (task notification `killed` or `failed`). Never guess
+the cause or attribute it to the user — say only what the notification states. Then:
+
+1. Run `R status` and tell the user one line (pass, jobs done, fix pass).
+2. **First stop in this `/review` invocation** → auto-resume once, no question: `R init --continue`,
+   spawn `review-orchestrator` again (`cache=<CACHE>`), keep the fallback wakeup, and say
+   `Orchestrator stopped at <pass> — resuming automatically.` Resuming is idempotent: finished jobs and
+   fix passes are kept.
+3. **Second stop** → do not resume again. Run `R summary --outcome interrupted --partial`, `Read` the
+   `SUMMARY` it names and show it verbatim (findings as of the last synthesized pass, with a *Partial*
+   note), then stop the fallback and end with `/review <original arguments> --continue`. No commit
+   gate — a partial run is never committed from here.
 
 ## 4. Decisions (`DECISIONS > 0`)
 

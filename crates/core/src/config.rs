@@ -99,6 +99,21 @@ fn default_acquire_timeout_secs() -> u64 {
     10
 }
 
+/// Who owns and migrates the outbox tables (`database.schema_mode`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SchemaMode {
+    /// The dispatcher owns the schema: it runs its embedded migrations at startup (unless
+    /// `--skip-migrations`) and refuses to start on a database whose migration history is ahead
+    /// of the binary.
+    #[default]
+    Managed,
+    /// The application owns and migrates the outbox tables (typically inside its own migration
+    /// history). The dispatcher never touches `_sqlx_migrations`; at startup it verifies that every
+    /// object it relies on exists, and the `migrate` subcommand is refused.
+    External,
+}
+
 #[derive(Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DatabaseConfig {
@@ -107,6 +122,9 @@ pub struct DatabaseConfig {
     /// How long to wait for a free connection before returning an error.
     #[serde(default = "default_acquire_timeout_secs")]
     pub acquire_timeout_secs: u64,
+    /// Who owns and migrates the outbox tables. Defaults to `managed`.
+    #[serde(default)]
+    pub schema_mode: SchemaMode,
 }
 
 impl std::fmt::Debug for DatabaseConfig {
@@ -123,6 +141,7 @@ impl std::fmt::Debug for DatabaseConfig {
             )
             .field("max_connections", &self.max_connections)
             .field("acquire_timeout_secs", &self.acquire_timeout_secs)
+            .field("schema_mode", &self.schema_mode)
             .finish()
     }
 }
@@ -2000,5 +2019,151 @@ filter = "info"
         assert_eq!(cfg.observability.stats_sample_interval_secs, 30);
         assert_eq!(cfg.observability.metrics_bind, "0.0.0.0:9091");
         assert!(cfg.observability.otel_endpoint.is_empty());
+    }
+
+    // ── database.schema_mode ──────────────────────────────────────────────────
+
+    /// `full_toml()` with `extra_toml` layered on top, returning the load error instead of panicking.
+    fn config_with_overlay(extra_toml: &str) -> Result<AppConfig, config::ConfigError> {
+        config::Config::builder()
+            .add_source(config::File::from_str(
+                full_toml(),
+                config::FileFormat::Toml,
+            ))
+            .add_source(config::File::from_str(extra_toml, config::FileFormat::Toml))
+            .build()?
+            .try_deserialize()
+    }
+
+    /// An `APP__*` environment layer fed from a map, like the one `AppConfig::load` adds, without
+    /// touching the process env.
+    fn env_layer(vars: &[(&str, &str)]) -> config::Environment {
+        config::Environment::with_prefix("APP")
+            .separator("__")
+            .source(Some(
+                vars.iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect::<HashMap<_, _>>(),
+            ))
+    }
+
+    #[test]
+    fn test_schema_mode_defaults_to_managed_when_absent() {
+        // full_toml() has no schema_mode key: a pre-1.1 config must keep deserializing as managed.
+        let cfg = build_config(full_toml());
+        assert_eq!(cfg.database.schema_mode, SchemaMode::Managed);
+        assert_eq!(SchemaMode::default(), SchemaMode::Managed);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn test_schema_mode_explicit_values_from_toml() {
+        for (raw, expected) in [
+            ("managed", SchemaMode::Managed),
+            ("external", SchemaMode::External),
+        ] {
+            let cfg = config_with_overlay(&format!("[database]\nschema_mode = \"{raw}\""))
+                .expect("valid schema_mode must load");
+            assert_eq!(cfg.database.schema_mode, expected);
+            assert!(cfg.validate().is_ok());
+        }
+    }
+
+    #[test]
+    fn test_schema_mode_invalid_value_is_rejected() {
+        // Only the exact lowercase spellings are accepted.
+        for raw in ["shared", "External", "MANAGED", ""] {
+            let err = config_with_overlay(&format!("[database]\nschema_mode = \"{raw}\""))
+                .expect_err("an invalid schema_mode must not load");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("database.schema_mode")
+                    && msg.contains(&format!("variant constructor {raw} for key")),
+                "error for {raw:?} should name the key and the value, got: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_schema_mode_env_override() {
+        // Mirrors `APP__DATABASE__SCHEMA_MODE=external`, the layer `AppConfig::load` adds on top
+        // of the files.
+        let cfg: AppConfig = config::Config::builder()
+            .add_source(config::File::from_str(
+                full_toml(),
+                config::FileFormat::Toml,
+            ))
+            .add_source(env_layer(&[("APP__DATABASE__SCHEMA_MODE", "external")]))
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        assert_eq!(cfg.database.schema_mode, SchemaMode::External);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn test_schema_mode_env_overrides_the_file_value() {
+        let cfg: AppConfig = config::Config::builder()
+            .add_source(config::File::from_str(
+                full_toml(),
+                config::FileFormat::Toml,
+            ))
+            .add_source(config::File::from_str(
+                "[database]\nschema_mode = \"external\"",
+                config::FileFormat::Toml,
+            ))
+            .add_source(env_layer(&[("APP__DATABASE__SCHEMA_MODE", "managed")]))
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        assert_eq!(cfg.database.schema_mode, SchemaMode::Managed);
+    }
+
+    #[test]
+    fn test_schema_mode_invalid_env_value_is_rejected() {
+        let result = config::Config::builder()
+            .add_source(config::File::from_str(
+                full_toml(),
+                config::FileFormat::Toml,
+            ))
+            .add_source(env_layer(&[("APP__DATABASE__SCHEMA_MODE", "shared")]))
+            .build()
+            .unwrap()
+            .try_deserialize::<AppConfig>();
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_load_schema_mode_env_var_overrides_file() {
+        use std::io::Write;
+        let _guard = LOAD_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut f = std::fs::File::create(dir.path().join("app_config.toml")).unwrap();
+        write!(f, "{}", full_toml()).unwrap();
+
+        // SAFETY: protected by LOAD_MUTEX; no concurrent thread touches these vars.
+        unsafe {
+            std::env::set_var("APP_CONFIG_DIR", dir.path().to_str().unwrap());
+            std::env::set_var("APP__DATABASE__SCHEMA_MODE", "external");
+        }
+        let result = AppConfig::load("local");
+        unsafe {
+            std::env::remove_var("APP__DATABASE__SCHEMA_MODE");
+            std::env::remove_var("APP_CONFIG_DIR");
+        }
+
+        assert_eq!(
+            result.expect("load failed").database.schema_mode,
+            SchemaMode::External
+        );
+    }
+
+    #[test]
+    fn test_database_config_debug_includes_schema_mode() {
+        let cfg = config_with_overlay("[database]\nschema_mode = \"external\"").unwrap();
+        assert!(format!("{:?}", cfg.database).contains("schema_mode: External"));
     }
 }

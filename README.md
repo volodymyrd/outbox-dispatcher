@@ -43,6 +43,9 @@ single binary so publishing services only need to `INSERT` into one table.
   `id` order; a periodic lookback sweep schedules events the high-water cursor
   already passed, so none are skipped
   ([details](docs/operations.md#commit-order-safety)).
+- **Shares your database** — `database.schema_mode = "external"` lets the
+  application own and migrate the outbox tables in its own history, e.g. sqlx
+  ([details](docs/deployment.md#sharing-the-applications-database-external-schema-mode)).
 - **Two completion modes** — `managed` (dispatcher marks the row done on 2xx)
   and `external` (receiver writes `processed_at` asynchronously).
 - **HMAC-SHA256 signing** — keys rotated via config + env-var indirection;

@@ -306,6 +306,10 @@ or re-pushing the underlying layers, so it's safe to run multiple times.
 
 - [ ] Edit the auto-generated GitHub Release notes: add a "Highlights" section
       summarising the user-visible changes (1–5 bullets).
+- [ ] If the release adds a migration, name it (file name and what it creates) in
+      the release notes and in `docs/deployment.md` (*Upgrading*): applications
+      in `database.schema_mode = "external"` copy it into their own migrations
+      and must run it before deploying the new dispatcher.
 - [ ] Add the release row to `README.md`'s top-of-file callout if the bump is
       a MAJOR or notable MINOR (patches don't need the README touch).
 - [ ] Post in whatever channel users follow (GitHub Discussions, internal

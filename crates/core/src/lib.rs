@@ -9,6 +9,7 @@ pub mod retention;
 pub mod retry;
 pub mod scheduler;
 pub mod schema;
+pub mod schema_check;
 pub mod timeout_sweep;
 
 pub use callbacks::{
@@ -17,7 +18,7 @@ pub use callbacks::{
 };
 pub use config::{
     AdminConfig, AppConfig, DatabaseConfig, DispatchConfig, HttpClientConfig, LogConfig, LogFormat,
-    ObservabilityConfig, RetentionConfig, SigningKeyConfig,
+    ObservabilityConfig, RetentionConfig, SchemaMode, SigningKeyConfig,
 };
 pub use dispatch::{Callback, dispatch_due};
 pub use error::{Error, Result, ValidationErrors};

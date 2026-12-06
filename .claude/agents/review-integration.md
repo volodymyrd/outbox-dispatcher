@@ -17,7 +17,8 @@ your context) are this codebase's cross-file invariants.
 
 `packet=<abs path>`. The packet lists `output_path`, `mode` (`full | diff | regression | sweep`),
 `files_list`, `pass_files`, `docs_list`, `local_reports_list`, `prior_feedback`, `diff_patch`, and
-contains the diff stat, the **changed-contract map** and the `.sqlx` status. If it is missing, return
+contains the diff stat, the **changed-contract map**, the **changed-wording** table and the `.sqlx`
+status. If it is missing, return
 `DOMAIN=integration FILE=none COUNT=0 ERROR=<what>` and stop.
 
 ## Procedure
@@ -28,7 +29,11 @@ contains the diff stat, the **changed-contract map** and the `.sqlx` status. If 
    endpoints, or refute → drop silently).
 2. Work from the **changed-contract map** first: each row is an identifier added, changed or removed in
    the diff, with the other places that mention it. A `removed` row that is still mentioned elsewhere is
-   the strongest drift signal. Confirm every lead in the source — the map comes from regexes. Read
+   the strongest drift signal. Then the **changed-wording** table: each row is a backticked phrase
+   (a command, SQL, a message fragment) that the diff replaced or dropped in one place, with the lines
+   that still use the old form. This is how a fix that never reached its other copies shows up. Each
+   remaining copy is either stale (a finding) or a deliberate difference (drop it). Confirm every lead
+   in the source — both tables come from regexes. Read
    `diff_patch` selectively (`grep -n '^--- a/' <diff_patch>`, then `Read` with offset/limit) — never
    the whole patch at once.
 3. Check the other side of every changed contract (in `full` mode: every contract defined in scope):

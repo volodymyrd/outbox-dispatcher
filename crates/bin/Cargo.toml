@@ -35,4 +35,5 @@ uuid = { workspace = true }
 [dev-dependencies]
 testcontainers = { workspace = true }
 testcontainers-modules = { workspace = true }
+tokio = { workspace = true, features = ["process", "time"] }
 wiremock = { workspace = true }

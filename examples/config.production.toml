@@ -18,6 +18,7 @@
 url = ""               # set via DATABASE_URL env var
 max_connections = 20
 acquire_timeout_secs = 10
+schema_mode = "managed"  # "external" when the application owns and migrates the outbox tables
 
 [dispatch]
 poll_interval_secs = 5

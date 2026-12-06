@@ -60,8 +60,13 @@ If the file is missing, return
       — fix every stale mention: docs, `envs/`, `examples/`, doc comments, CLAUDE.md design notes. Keep
       numbers in the `docs/operations.md` config table only; other docs link to it. Commented-out example
       values in `envs/` and `examples/` must pass validation.
-   b. Operator or recovery text you wrote works from the state the failure leaves behind (exact SQL).
-   c. Comments and log messages next to code you changed still describe what it does.
+   b. Every command line, message text or documented rule your fix changed (e.g. a dump command gained
+      `RUST_LOG=off`, or a check now refuses more cases): grep the old wording across the repo —
+      `grep -rnF '<old wording>' --include='*.rs' --include='*.md' --include='*.toml' . | grep -v -e '^./.claude/' -e '^./code-review/' -e '^./target/'`
+      — and in this same pass update every other copy that gives the same instruction or states the
+      same rule, including tests that assert the exact text. List the extra places in `**Applied:**`.
+   c. Operator or recovery text you wrote works from the state the failure leaves behind (exact SQL).
+   d. Comments and log messages next to code you changed still describe what it does.
 6. If any `sqlx` query macro changed: regenerate the cache before clippy, then stage the cache —
    ```bash
    pg_isready -h localhost -p 5434 >/dev/null 2>&1 || docker compose up -d
