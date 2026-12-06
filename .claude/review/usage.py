@@ -71,7 +71,9 @@ def first_command(path):
         if d.get("type") != "user":
             continue
         c = d["message"]["content"]
-        text = c if isinstance(c, str) else json.dumps(c)
+        if not isinstance(c, str):   # tool results can quote other sessions' commands
+            c = "".join(b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text")
+        text = c
         m = re.search(r"<command-name>/?([\w:-]+)</command-name>", text)
         if m and m.group(1) not in ("login", "effort", "model", "clear", "usage", "config"):
             a = re.search(r"<command-args>(.*?)</command-args>", text, re.S)
