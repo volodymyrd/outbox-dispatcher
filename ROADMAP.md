@@ -37,6 +37,26 @@ Bug-fix release; no schema or protocol break (one additive index migration).
 
 ---
 
+## Minor — v1.1.0
+
+Additive feature release; no schema or protocol break, and `managed` stays the
+default.
+
+- **External schema mode.** An application that owns its database migrations
+  (typically with sqlx) could not share a database with the dispatcher: both
+  record versions in `_sqlx_migrations`, so the dispatcher refused to start on
+  the application's timestamped versions and `migrate` failed on versions it did
+  not know. New `database.schema_mode` (`"managed"`, the default, or
+  `"external"`; env override `APP__DATABASE__SCHEMA_MODE`). In `external` mode
+  the application copies the SQL printed by `outbox-dispatcher migrations dump`
+  into its own migrations; the dispatcher never reads or writes
+  `_sqlx_migrations`, refuses `migrate`, and at startup (`run` and `rescan`)
+  verifies that every object it relies on exists, failing with one error that
+  lists everything missing. Details: `docs/deployment.md` (*Sharing the
+  application's database*).
+
+---
+
 ## Near term — v1.1
 
 Code-review carry-overs from the v1.0 ship and the highest-value polish items.

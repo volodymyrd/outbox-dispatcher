@@ -50,6 +50,7 @@ cargo sort --workspace
 |---------------------------------------|------------------------------------------------------------------------|
 | `crates/core/src/repo.rs`             | `Repo` trait definition + full `PgRepo` impl                           |
 | `crates/core/src/schema.rs`           | Public data types (`RawEvent`, `CallbackTarget`, `DueDelivery`, …)     |
+| `crates/core/src/schema_check.rs`     | `REQUIRED_SCHEMA` list + external-mode schema verification             |
 | `crates/core/src/error.rs`            | `Error` enum + `Result<T>` alias for the core crate                    |
 | `crates/core/src/retry.rs`            | `compute_next_available_at` (backoff + jitter)                         |
 | `crates/core/src/callbacks.rs`        | `parse_callbacks`, structural validation, SSRF denylist                |
@@ -95,7 +96,7 @@ Set `database.url` via `.env.toml` or the `DATABASE_URL` env var.
 DATABASE_URL=postgres://outbox:outbox@localhost:5434/outbox_dispatcher cargo run -- migrate
 DATABASE_URL=postgres://outbox:outbox@localhost:5434/outbox_dispatcher cargo run
 DATABASE_URL=postgres://outbox:outbox@localhost:5434/outbox_dispatcher cargo run -- --skip-migrations
-cargo run -- migrations dump            # print embedded SQL to stdout
+RUST_LOG=off cargo run -- migrations dump   # print embedded SQL to stdout (RUST_LOG=off drops the log lines)
 cargo run -- rescan --since 2026-01-01T00:00:00Z   # idempotent backfill
 RUST_LOG=debug cargo run                # verbose logging
 ```
@@ -131,7 +132,9 @@ cargo test --test '*'
 - **Commit-order safety**: `outbox_events.id` is allocated at INSERT but visible at COMMIT, so the high-water cursor can pass an id whose transaction commits later. `schedule_missed_events` (startup + every `dispatch.schedule_lookback_interval_secs`) schedules events with `id <= cursor`, `created_at` within `dispatch.schedule_lookback_secs` (DB time) and no delivery rows, through the same `schedule_event` path as the cursor fast path. This relies on every scheduling path writing at least one delivery row and on all delivery inserts being `ON CONFLICT DO NOTHING`. Retention therefore requires an event to have a delivery row before deleting it, and `recover_cursor` takes the max event id over the newest 1000 delivery rows (a sweep inserts delivery rows for *older* events).
 - **No-transaction migrations**: a migration whose file starts with the exact line `-- no-transaction` runs outside a transaction (sqlx checks `starts_with`). `0002` needs it for `CREATE INDEX CONCURRENTLY`. New migration files are not tracked by `sqlx::migrate!` on stable (no `build.rs`), so `touch` the file with the macro (e.g. `crates/bin/src/main.rs`) after adding one in an incremental build.
 - **Migration locking**: `run_migrations` takes `MIGRATION_ADVISORY_LOCK_ID` on one **detached** connection (closed afterwards, so the session lock never lingers in the pool) and runs `MIGRATOR.run(&mut *conn)` on that same connection. Acquire it by polling `pg_try_advisory_lock`, never a blocking `pg_advisory_lock`: a parked waiter holds a snapshot that `CREATE INDEX CONCURRENTLY` (0002) waits on, which deadlocks the build. Never take the lock via `.execute(pool)` — the pool hands out a different connection each call. After migrating, still under the lock, startup rebuilds `idx_outbox_events_created_at` automatically if it is INVALID or missing (`DROP INDEX CONCURRENTLY IF EXISTS` then `CREATE INDEX CONCURRENTLY`, two statements). The migration session sets both `statement_timeout = 0` and `lock_timeout = 0`: CONCURRENTLY waits on older transactions through lock waits that `lock_timeout` would cancel, leaving an INVALID index. If another session is building an index (`pg_stat_progress_create_index`), the rebuild is skipped with a warning instead of dropping that build. `DELETE FROM _sqlx_migrations` is only for downgrade steps.
-- **Downgrade guard**: `validate_schema` queries `_sqlx_migrations`; treat Postgres SQLSTATE `42P01` (undefined_table) as "no migrations applied" so `--skip-migrations` works on a fresh DB.
+- **Downgrade guard**: `validate_schema` queries `_sqlx_migrations`; treat Postgres SQLSTATE `42P01` (undefined_table) as "no migrations applied" so `--skip-migrations` works on a fresh DB. It runs in `managed` mode only.
+- **External schema mode** (`database.schema_mode = "external"`, default `"managed"`): the application owns and migrates the outbox tables, typically inside its own sqlx history, so the dispatcher must never touch `_sqlx_migrations` (no migrations at startup, no `validate_schema`, `migrate` refused). `prepare_schema` in `main.rs` picks the path; in external mode `find_missing_objects` (`crates/core/src/schema_check.rs`) verifies every object in `REQUIRED_SCHEMA` through runtime catalog queries (no `.sqlx/` change) and the startup fails with one error listing everything missing. Names resolve through `search_path`, like the dispatcher's own unqualified queries.
+- **Every new migration must also update `REQUIRED_SCHEMA`** in `crates/core/src/schema_check.rs` (tables, columns, unique keys, foreign keys, indexes, triggers, functions the migration adds, renames or drops). `required_schema_covers_everything_the_migrations_create` (`crates/core/tests/external_schema_integration.rs`) fails when the list and the migrations drift apart. Release notes and `docs/deployment.md` (*Upgrades in external mode*) must name the new migration, since external-mode users copy it into their own migrations.
 - **HMAC body bytes**: feed the raw payload to HMAC via `mac.update(body)`. Never `String::from_utf8_lossy(body)` (mutates non-UTF-8 with U+FFFD) or `format!("{ts}.{body}")` (allocates the full payload). Stream `format!("{ts}.")` then `body`.
 - **Retry index guard**: clamp with `attempt.max(1) as usize - 1` before indexing the backoff schedule — `(attempt - 1) as usize` silently wraps to `usize::MAX` if `attempt == 0` and pegs to the longest backoff.
 - **Session-bound state**: advisory locks, `SET LOCAL`, and `LISTEN` are tied to the underlying `PgConnection`. Acquire from `pool.acquire()` and reuse the same `&mut conn` for the whole sequence — never `.execute(pool)` in pieces.
@@ -179,7 +182,7 @@ cargo test --test '*'
 
 ### Database
 
-- All queries use SQLx compile-time macros (`sqlx::query!`, `sqlx::query_as!`, `sqlx::query_scalar!`).
+- All queries use SQLx compile-time macros (`sqlx::query!`, `sqlx::query_as!`, `sqlx::query_scalar!`). The one exception is the startup schema guards (`validate_schema` in `main.rs`, `crates/core/src/schema_check.rs`): they read catalogs and `_sqlx_migrations` with runtime `sqlx::query*` calls, so `.sqlx/` does not change for them.
 
 ### Logging
 

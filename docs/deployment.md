@@ -83,6 +83,84 @@ To skip migrations and start directly (useful when migrations are managed extern
 outbox-dispatcher --skip-migrations
 ```
 
+This only skips applying migrations: the downgrade guard (see [Upgrading](#upgrading)) still reads `_sqlx_migrations`. When the outbox tables live in a database that an application migrates itself, use [external schema mode](#sharing-the-applications-database-external-schema-mode) instead.
+
+## Sharing the application's database (external schema mode)
+
+A transactional outbox only works if the publisher inserts into `outbox_events` in the same transaction as its own data, so the outbox tables belong in the **application's database**. That clashes with the dispatcher's default, `database.schema_mode = "managed"`, where the dispatcher owns the schema: it runs its embedded migrations at startup, records them in the `_sqlx_migrations` table and refuses to start when that table lists a version newer than the binary knows.
+
+An application that migrates with sqlx records its own versions (usually timestamps such as `20261204120000`) in that same table, and the dispatcher cannot start on that database: sqlx refuses to run the dispatcher's migrations because the table holds applied versions it does not know, and with `--skip-migrations` the downgrade guard stops it with `schema version mismatch`. `outbox-dispatcher migrate` fails for the same reason.
+
+In **external** schema mode the application owns and migrates the outbox tables. The dispatcher never creates, alters or records anything in the schema (its database role needs no DDL privileges), never reads `_sqlx_migrations`, and instead checks at startup that every object it relies on exists.
+
+### Setting it up
+
+1. **Print the migration SQL and copy it into the application's own migrations**, in order:
+
+   ```bash
+   RUST_LOG=off outbox-dispatcher migrations dump > outbox-migrations.sql
+   ```
+
+   `RUST_LOG=off` keeps the dispatcher's startup log lines (written to stdout) out of the file. Like every subcommand, `migrations dump` loads and validates the full configuration first (it does not connect to the database), so run it with the same environment as the dispatcher (`APP_ENV`, `DATABASE_URL`, `ADMIN_TOKEN` and the signing-key variables), or it exits with a configuration error and leaves the file empty. The dump precedes each migration with `-- Version:` and `-- Description:` comment lines; leave them out of the application's migration files. The same SQL is in the repository's `migrations/` directory and under `/app/migrations/` in the Docker image.
+
+2. **Run them with the application's migration tool**, before the dispatcher starts. Migration `0002` needs care; see [below](#migration-0002-and-create-index-concurrently).
+
+3. **Set the mode** in the dispatcher's configuration:
+
+   ```toml
+   [database]
+   schema_mode = "external"   # "managed" (the default) or "external"
+   ```
+
+   or with the environment variable `APP__DATABASE__SCHEMA_MODE=external`.
+
+4. **Never run `outbox-dispatcher migrate`.** In external mode it refuses and points back here. The dispatcher does not migrate at startup either, with or without `--skip-migrations`.
+
+On startup, and before `rescan` runs, the dispatcher verifies the schema. It logs `outbox schema verified` and carries on, or it refuses to start with one error that lists everything that is missing:
+
+```
+error: database.schema_mode is "external" but the outbox schema is incomplete; 2 object(s) missing or unusable:
+  - column outbox_deliveries.completion_cycles
+  - index idx_outbox_events_created_at on outbox_events
+```
+
+The dispatcher's queries use unqualified table names, so the tables must be on the `search_path` of its connections, and the check resolves names the same way. If they live in a schema other than `public`, set it for the dispatcher's database role, for example `ALTER ROLE outbox_dispatcher SET search_path = app, public;`.
+
+### What the startup check verifies
+
+- both tables, `outbox_events` and `outbox_deliveries`, with every column the dispatcher reads or writes;
+- the unique keys: the primary key and `event_id` on `outbox_events`, the primary key on `outbox_deliveries`, and the unique key on `outbox_deliveries (event_id, callback_name)` that `INSERT ... ON CONFLICT` relies on (matched by columns, whatever the constraint is called; each must be a valid, non-partial unique index that is not `DEFERRABLE`);
+- the foreign key `outbox_deliveries (event_id) -> outbox_events (event_id) ON DELETE CASCADE`, which the retention worker relies on;
+- every index, including `idx_outbox_events_created_at` from migration `0002`, and that it is valid;
+- the `outbox_events_notify` trigger and its function `outbox_notify_new_event()`, which wake the scheduler through `LISTEN`/`NOTIFY`.
+
+Only the presence of these objects is checked, not column types, defaults or `CHECK` constraints, so copy the SQL verbatim. The list is kept in `crates/core/src/schema_check.rs`.
+
+### Migration 0002 and `CREATE INDEX CONCURRENTLY`
+
+Migration `0002` builds `idx_outbox_events_created_at` with `CREATE INDEX CONCURRENTLY`, which Postgres refuses to run inside a transaction block, so **the application's migration tool must run that migration outside a transaction**. sqlx does so for a migration file whose very first line is `-- no-transaction`, which is why that line heads `0002`; keep it as the first line of the file, above everything else (this is why the dump's `-- Version:` lines must not be copied). Other tools have their own switch; check yours.
+
+For a brand-new, empty `outbox_events` table there is nothing to wait for and no publisher to block, so a plain `CREATE INDEX` is fine. The index can then be created in the same migration as the tables, inside the tool's usual transaction, and the `-- no-transaction` line is not needed:
+
+```sql
+-- ...the SQL of migration 0001...
+
+CREATE INDEX idx_outbox_events_created_at ON outbox_events (created_at);
+```
+
+On a table that already has rows, keep `CONCURRENTLY`: a plain `CREATE INDEX` blocks publishers' writes while it builds. An `INVALID` index is also what a concurrent build that is still running looks like (check `SELECT * FROM pg_stat_progress_create_index;` and wait for it before touching anything). If a concurrent build fails, Postgres leaves an `INVALID` index behind and the startup check reports it. Re-running the application's migration does not repair it, because the migration is already recorded, and in external mode the dispatcher never rebuilds it. Build it by hand, as two separate statements in a session with no `statement_timeout` or `lock_timeout`: `DROP INDEX CONCURRENTLY IF EXISTS idx_outbox_events_created_at;` then `CREATE INDEX CONCURRENTLY idx_outbox_events_created_at ON outbox_events (created_at);`.
+
+### Upgrades in external mode
+
+Each release lists the migrations it adds (see [Upgrading](#upgrading)); `RUST_LOG=off outbox-dispatcher migrations dump` of the new binary (run with the dispatcher's environment, as in [Setting it up](#setting-it-up)) prints all of them, so a diff against the application's copy shows what is new.
+
+1. **Add the new release's migrations to the application and run them first.** Migrations are additive, so dispatchers that are still running the old version keep working.
+2. **Then deploy the new dispatcher.** If something is missing it refuses to start and names it; the old replicas keep running meanwhile.
+
+External mode has no downgrade guard, since the dispatcher does not read the migration history: an older dispatcher is not stopped from starting on a newer schema. Releases within a major version only add to the schema, so an older dispatcher keeps working on it.
+
+An existing `managed` deployment can switch by changing the setting alone: the tables it created already pass the check, and the rows it recorded in `_sqlx_migrations` are simply no longer read.
+
 ## Running the binary directly
 
 ```bash
@@ -231,6 +309,8 @@ spec:
 ```
 
 ## Upgrading
+
+This is the default `managed` mode. If the application owns the schema, see [Upgrades in external mode](#upgrades-in-external-mode).
 
 1. Pull the new image (or binary).
 2. The dispatcher validates that the database schema version is not newer than the binary. If it is, startup is refused — upgrade the binary first.

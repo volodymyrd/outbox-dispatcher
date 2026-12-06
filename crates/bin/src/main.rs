@@ -6,9 +6,10 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use outbox_dispatcher_admin_api::{AdminState, build_router};
+use outbox_dispatcher_core::schema_check::find_missing_objects;
 use outbox_dispatcher_core::{
     AppConfig, DatabaseConfig, DispatchConfig, KeyRing, LogConfig, LogFormat, ObservabilityConfig,
-    PgRepo, Repo, metrics, run_retention_worker, run_scheduler_with_cycle_tracker,
+    PgRepo, Repo, SchemaMode, metrics, run_retention_worker, run_scheduler_with_cycle_tracker,
     schedule_new_deliveries,
 };
 use outbox_dispatcher_http_callback::HttpCallback;
@@ -123,6 +124,7 @@ async fn run() -> Result<()> {
         }
 
         Some(Command::Migrate) => {
+            ensure_migrate_allowed(config.database.schema_mode)?;
             let pool = connect_pool(&config.database).await?;
             run_migrations(&pool).await?;
             info!("migrations complete");
@@ -140,10 +142,7 @@ async fn run() -> Result<()> {
                 })?;
 
             let pool = connect_pool(&config.database).await?;
-            if !cli.skip_migrations {
-                run_migrations(&pool).await?;
-            }
-            validate_schema(&pool).await?;
+            prepare_schema(&pool, config.database.schema_mode, cli.skip_migrations).await?;
 
             let dispatch_config = DispatchConfig::from(config.dispatch.clone());
             let repo = Arc::new(PgRepo::new(pool.clone(), dispatch_config.clone()));
@@ -191,11 +190,7 @@ async fn run() -> Result<()> {
         None => {
             let pool = connect_pool(&config.database).await?;
 
-            if !cli.skip_migrations {
-                run_migrations(&pool).await?;
-            }
-
-            validate_schema(&pool).await?;
+            prepare_schema(&pool, config.database.schema_mode, cli.skip_migrations).await?;
 
             // Install the Prometheus metrics exporter before starting any workers.
             init_metrics(&config.observability).context("initialising Prometheus exporter")?;
@@ -492,6 +487,71 @@ const INDEX_REBUILD_HINT: &str = "rebuilding idx_outbox_events_created_at failed
     `DROP INDEX CONCURRENTLY IF EXISTS idx_outbox_events_created_at;` and then, as a separate \
     statement, `CREATE INDEX CONCURRENTLY idx_outbox_events_created_at ON outbox_events \
     (created_at);`";
+
+/// Pointer to the operator docs, shown wherever external mode refuses to proceed.
+const EXTERNAL_MODE_DOCS: &str =
+    "docs/deployment.md, section \"Sharing the application's database (external schema mode)\"";
+
+/// Brings the database to a state the dispatcher can run against, according to who owns the schema.
+///
+/// Managed: run the embedded migrations (unless `--skip-migrations`), then apply the downgrade guard.
+/// External: never migrate and never read `_sqlx_migrations`; verify the required objects instead.
+async fn prepare_schema(pool: &PgPool, mode: SchemaMode, skip_migrations: bool) -> Result<()> {
+    match mode {
+        SchemaMode::Managed => {
+            if !skip_migrations {
+                run_migrations(pool).await?;
+            }
+            validate_schema(pool).await
+        }
+        SchemaMode::External => {
+            info!(
+                "database.schema_mode is external: not running migrations, \
+                 verifying the outbox schema instead"
+            );
+            verify_external_schema(pool).await
+        }
+    }
+}
+
+/// `migrate` would apply the dispatcher's migrations to a database whose migration history belongs to
+/// the application, so it is refused in external mode.
+fn ensure_migrate_allowed(mode: SchemaMode) -> Result<()> {
+    if mode == SchemaMode::External {
+        anyhow::bail!(
+            "`migrate` is disabled because database.schema_mode is \"external\": the application owns and \
+             migrates the outbox tables, and the dispatcher must not touch the database's migration \
+             history (_sqlx_migrations).\n\n\
+             To print the SQL to add to the application's own migrations:\n  \
+             RUST_LOG=off outbox-dispatcher migrations dump\n\n\
+             To let the dispatcher migrate its own database instead, set database.schema_mode = \
+             \"managed\" (APP__DATABASE__SCHEMA_MODE=managed).\n\n\
+             See {EXTERNAL_MODE_DOCS}."
+        );
+    }
+    Ok(())
+}
+
+/// Refuses to start unless every object the dispatcher relies on exists (external schema mode).
+async fn verify_external_schema(pool: &PgPool) -> Result<()> {
+    let problems = find_missing_objects(pool)
+        .await
+        .context("verifying the outbox schema (database.schema_mode = \"external\")")?;
+
+    if problems.is_empty() {
+        info!("outbox schema verified");
+        return Ok(());
+    }
+
+    anyhow::bail!(
+        "database.schema_mode is \"external\" but the outbox schema is incomplete; \
+         {} object(s) missing or unusable:\n  - {}\n\n\
+         In external mode the application owns these tables: add the missing objects to its own \
+         migrations. `RUST_LOG=off outbox-dispatcher migrations dump` prints the SQL; see {EXTERNAL_MODE_DOCS}.",
+        problems.len(),
+        problems.join("\n  - ")
+    )
+}
 
 /// Refuses to start if the database schema is ahead of this binary (downgrade guard).
 async fn validate_schema(pool: &PgPool) -> Result<()> {

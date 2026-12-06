@@ -72,6 +72,20 @@ Then stop the fallback (`ScheduleWakeup` with `stop: true`), `Read` `SUMMARY` an
 verbatim — it is the final report. `OUTCOME=rate-limited` → also say when to resume
 (`R status`, `RESUME_AT.txt`) with `/review <original arguments> --continue`, and stop here.
 
+**The orchestrator stops without a result line** (task notification `killed`, `failed`, or a final
+message with no `OUTCOME=`). Never guess the cause or attribute it to the user — say only what the
+notification states. Then:
+
+1. Run `R status` and tell the user one line (pass, jobs done, fix pass).
+2. **First stop in this `/review` invocation** → auto-resume once, no question: `R init --continue`,
+   spawn `review-orchestrator` again (`cache=<CACHE>`), keep the fallback wakeup, and say
+   `Orchestrator stopped at <pass> — resuming automatically.` Resuming is idempotent: finished jobs and
+   fix passes are kept.
+3. **Second stop** → do not resume again. Run `R summary --outcome interrupted --partial`, `Read` the
+   `SUMMARY` it names and show it verbatim (findings as of the last synthesized pass, with a *Partial*
+   note), then stop the fallback and end with `/review <original arguments> --continue`. No commit
+   gate — a partial run is never committed from here.
+
 ## 4. Decisions (`DECISIONS > 0`)
 
 `R decisions` prints `F<n><TAB><severity><TAB><location><TAB><question · A) … · B) …>` per finding. Ask
