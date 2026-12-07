@@ -263,7 +263,7 @@ outbox-dispatcher rescan --since 2026-04-01T00:00:00Z
 
 ```toml
 [dispatch]
-# schedule_lookback_secs = 2470        # lookback window; unset = max(600, 2 x worst-case sweep gap) = 2470 with the default settings; 0 disables the sweep (max 604800 = 7 days)
+# schedule_lookback_secs = 4270        # lookback window; unset = max(600, 2 x worst-case sweep gap) = 4270 with the default settings; 0 disables the sweep (max 604800 = 7 days)
 schedule_lookback_interval_secs = 30   # how often the sweep runs; must be >= 5; schedule_lookback_secs must exceed interval + poll_interval_secs + the dispatch cycle
 ```
 

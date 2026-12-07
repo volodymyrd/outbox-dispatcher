@@ -127,7 +127,6 @@ docker pull ghcr.io/volodymyrd/outbox-dispatcher:MAJOR.MINOR.PATCH
 docker run --rm \
   -e DATABASE_URL=postgres://outbox:outbox@host.docker.internal:5434/outbox_dispatcher \
   -e APP__ADMIN__AUTH_TOKEN=smoke-token \
-  -e APP__DISPATCH__DISPATCH_CONCURRENCY=8 \
   ghcr.io/volodymyrd/outbox-dispatcher:MAJOR.MINOR.PATCH migrate
 ```
 
@@ -136,8 +135,6 @@ The binary validates the full config before running any subcommand, so
 
 - `APP__ADMIN__AUTH_TOKEN` — required; the admin API refuses to start without
   a bearer token.
-- `APP__DISPATCH__DISPATCH_CONCURRENCY=8` — the base config default (16)
-  exceeds `database.max_connections` (10); any value ≤ 10 passes validation.
 
 ### 5.4 Start a local HTTP receiver
 
@@ -174,7 +171,6 @@ In a third terminal:
 docker run --rm \
   -e DATABASE_URL=postgres://outbox:outbox@host.docker.internal:5434/outbox_dispatcher \
   -e APP__ADMIN__AUTH_TOKEN=smoke-token \
-  -e APP__DISPATCH__DISPATCH_CONCURRENCY=8 \
   -e APP__DISPATCH__ALLOW_INSECURE_URLS=true \
   -e APP__DISPATCH__ALLOW_PRIVATE_IP_TARGETS=true \
   -e APP__DISPATCH__ALLOW_UNSIGNED_CALLBACKS=true \

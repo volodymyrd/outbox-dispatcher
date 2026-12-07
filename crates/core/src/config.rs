@@ -169,7 +169,7 @@ const DEFAULT_MAX_CALLBACKS_PER_EVENT: u32 = 32;
 const DEFAULT_SCHEDULE_BATCH_SIZE: u32 = 500;
 const DEFAULT_SCHEDULE_LOOKBACK_SECS: u64 = 600;
 const DEFAULT_SCHEDULE_LOOKBACK_INTERVAL_SECS: u64 = 30;
-const DEFAULT_DISPATCH_CONCURRENCY: usize = 16;
+const DEFAULT_DISPATCH_CONCURRENCY: usize = 8;
 
 fn default_max_callbacks_per_event() -> u32 {
     DEFAULT_MAX_CALLBACKS_PER_EVENT
@@ -196,7 +196,7 @@ pub struct DispatchSettings {
     pub poll_interval_secs: u64,
     pub batch_size: i64,
     /// Maximum number of concurrent in-flight HTTP calls per dispatch cycle.
-    /// Defaults to 16; decouples HTTP parallelism from fetch granularity.
+    /// Defaults to 8; decouples HTTP parallelism from fetch granularity.
     #[serde(default = "default_dispatch_concurrency")]
     pub dispatch_concurrency: usize,
     /// Maximum number of new events to fetch per scheduling cycle.
@@ -1134,7 +1134,7 @@ filter = "info"
     #[test]
     fn test_dispatch_config_default_enables_lookback_sweep() {
         let dc = DispatchConfig::default();
-        assert_eq!(dc.schedule_lookback, Duration::from_secs(2470));
+        assert_eq!(dc.schedule_lookback, Duration::from_secs(4270));
         assert_eq!(dc.schedule_lookback_interval, Duration::from_secs(30));
     }
 
@@ -1952,6 +1952,133 @@ filter = "info"
         }
 
         assert_eq!(cfg.database.url, "postgres://from-env/db");
+    }
+
+    fn toml_without_dispatch_concurrency(max_connections: u32) -> String {
+        format!(
+            r#"
+[database]
+url = "postgres://user:pass@localhost/db"
+max_connections = {max_connections}
+
+[dispatch]
+poll_interval_secs = 5
+batch_size = 50
+max_attempts = 6
+backoff_secs = [30, 120, 600, 3600, 21600, 86400]
+handler_timeout_secs = 30
+lock_buffer_secs = 10
+external_timeout_sweep_interval_secs = 60
+max_completion_cycles = 20
+payload_size_limit_bytes = 1048576
+notify_channel = "outbox_events_new"
+
+[log]
+format = "json"
+filter = "info"
+
+[admin]
+bind = "0.0.0.0:9090"
+auth_token = "test-token"
+"#
+        )
+    }
+
+    #[test]
+    fn default_dispatch_concurrency_applies_when_key_absent() {
+        let cfg = build_config(&toml_without_dispatch_concurrency(10));
+        assert_eq!(
+            cfg.dispatch.dispatch_concurrency,
+            DEFAULT_DISPATCH_CONCURRENCY
+        );
+        assert_eq!(cfg.dispatch.dispatch_concurrency, 8);
+        assert_eq!(
+            DispatchConfig::default().dispatch_concurrency,
+            DEFAULT_DISPATCH_CONCURRENCY
+        );
+        assert_eq!(
+            DispatchConfig::from(cfg.dispatch).dispatch_concurrency,
+            DEFAULT_DISPATCH_CONCURRENCY
+        );
+    }
+
+    #[test]
+    fn default_dispatch_concurrency_passes_validation_with_shipped_max_connections() {
+        // A config that omits dispatch_concurrency must validate against the pool size
+        // that envs/app_config.toml ships.
+        let shipped_max_connections: u32 = config::Config::builder()
+            .add_source(config::File::from(std::path::Path::new(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../envs/app_config.toml"
+            ))))
+            .build()
+            .expect("read shipped base config")
+            .get("database.max_connections")
+            .expect("shipped base config sets database.max_connections");
+        let cfg = build_config(&toml_without_dispatch_concurrency(shipped_max_connections));
+        if let Err(e) = cfg.validate() {
+            panic!("default dispatch_concurrency failed validation: {e:?}");
+        }
+    }
+
+    #[test]
+    fn default_dispatch_concurrency_rejected_below_max_connections_floor() {
+        let max_connections = DEFAULT_DISPATCH_CONCURRENCY as u32 - 1;
+        let cfg = build_config(&toml_without_dispatch_concurrency(max_connections));
+        let errs = cfg.validate().unwrap_err();
+        assert!(errs.0.iter().any(|e| e.contains(&format!(
+            "dispatch.dispatch_concurrency ({DEFAULT_DISPATCH_CONCURRENCY}) must be <= \
+             database.max_connections ({max_connections})"
+        ))));
+    }
+
+    #[test]
+    fn test_shipped_envs_pass_validation_without_overrides() {
+        let _guard = LOAD_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
+        let envs = concat!(env!("CARGO_MANIFEST_DIR"), "/../../envs");
+
+        // envs/app_config_personal.toml is gitignored (developer-local), so it is not shipped.
+        let mut env_names = vec!["none".to_string()];
+        env_names.extend(
+            std::fs::read_dir(envs)
+                .expect("read envs dir")
+                .filter_map(|entry| {
+                    let file = entry.ok()?.file_name().into_string().ok()?;
+                    Some(
+                        file.strip_prefix("app_config_")?
+                            .strip_suffix(".toml")?
+                            .to_string(),
+                    )
+                })
+                .filter(|env| env != "personal"),
+        );
+        assert!(
+            env_names.len() > 1,
+            "no envs/app_config_*.toml overlays found"
+        );
+
+        // SAFETY: protected by LOAD_MUTEX; no concurrent thread touches these vars.
+        unsafe {
+            std::env::set_var("APP_CONFIG_DIR", envs);
+            std::env::set_var("DATABASE_URL", "postgres://user:pass@localhost/db");
+            std::env::set_var("ADMIN_TOKEN", "test-token");
+        }
+        let loaded: Vec<_> = env_names
+            .iter()
+            .map(|env| (env.clone(), AppConfig::load(env)))
+            .collect();
+        unsafe {
+            std::env::remove_var("APP_CONFIG_DIR");
+            std::env::remove_var("DATABASE_URL");
+            std::env::remove_var("ADMIN_TOKEN");
+        }
+
+        for (name, cfg) in loaded {
+            let cfg = cfg.unwrap_or_else(|e| panic!("{name}: load failed: {e}"));
+            if let Err(e) = cfg.validate() {
+                panic!("{name}: shipped config failed validation: {e:?}");
+            }
+        }
     }
 
     // ── ObservabilityConfig ───────────────────────────────────────────────────
