@@ -317,6 +317,10 @@ This is the default `managed` mode. If the application owns the schema, see [Upg
 3. Deploy the new binary/image. Migrations run automatically on startup.
 4. For zero-downtime: run old and new replicas concurrently during rollout. The schema is forward-compatible within a major version.
 
+### Upgrading to 1.1.1
+
+The default `dispatch.dispatch_concurrency` drops from 16 to 8, so the shipped `envs/app_config.toml` validates against its own `database.max_connections = 10` without overrides. If your config raises `max_connections` but relied on the inherited 16, set `dispatch_concurrency` explicitly to keep the same HTTP parallelism. With the lower value, an unset `schedule_lookback_secs` auto-sizes to 4270 instead of 2470 (see [the config table](operations.md#configuration)).
+
 ### Upgrading to 1.0.1
 
 1.0.1 fixes a scheduling gap: an event whose publishing transaction committed after a higher-id event could be skipped by the scheduler's cursor and never delivered (see [Commit-order safety](operations.md#commit-order-safety)). It adds migration `0002`, an index on `outbox_events (created_at)` used by the new lookback sweep. The two new `[dispatch]` keys have defaults: an unset `schedule_lookback_secs` is 600, or twice the worst-case gap between sweeps (`schedule_lookback_interval_secs + poll_interval_secs + ceil(batch_size / dispatch_concurrency) × 300`, the per-callback `timeout_seconds` ceiling) when that is larger, so an existing config keeps validating. An explicit `schedule_lookback_secs` must exceed that gap or 1.0.1 (including `migrate`) refuses to start.

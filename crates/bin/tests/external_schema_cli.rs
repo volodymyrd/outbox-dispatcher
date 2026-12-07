@@ -90,8 +90,8 @@ async fn application_database() -> (String, PgPool, testcontainers::ContainerAsy
 
 /// The dispatcher binary with a hermetic environment: only the variables set here are visible.
 ///
-/// The base `envs/app_config.toml` alone fails validation (`dispatch_concurrency` 16 exceeds
-/// `max_connections` 10; the per-environment files lower it), hence the two overrides.
+/// `max_connections` is lowered to 5 and `dispatch_concurrency` to 4 to keep the test's
+/// connection use small; the shipped defaults validate without overrides.
 fn dispatcher(database_url: &str) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_outbox-dispatcher"));
     cmd.env_clear()
